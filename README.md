@@ -370,3 +370,32 @@ as a software bug.
   and what is still open.
 - [`rocm-migraphx-ort-builder`](../rocm-migraphx-ort-builder): the mainline
   (gfx900 and newer) build that this repo split from and follows version-wise.
+
+## License
+
+The [MIT License](LICENSE) applies to the files that I (Schaka) and other
+contributors wrote for this repo, such as the Dockerfiles, build scripts, CI
+workflows, tools and docs. By contributing to this repo, you agree to license
+your contribution under the MIT License, unless it falls under another project's
+license as described below.
+
+It does not replace or change the license of any existing project that this repo
+adopts, includes or patches. That material keeps its original license and
+copyright notices:
+
+- `vllm/` and `rocm7.14/vllm/` are forks of
+  [vLLM](https://github.com/vllm-project/vllm) and stay under the Apache License
+  2.0, including the gfx803 changes in them. See `vllm/LICENSE` and
+  `rocm7.14/vllm/LICENSE`.
+- Third-party code inside those forks keeps its own license, for example
+  `vllm/vllm/third_party/flash_linear_attention/LICENSE`.
+- Patches modify other projects, such as the ROCm components, PyTorch, Triton,
+  ONNX Runtime, llama.cpp and the Linux kernel. Upstream code in a patch, and the
+  patched result, stay under the license of the project being patched.
+- Code copied from an upstream project, and binaries built from upstream sources
+  (`*.hsaco`, `libhsa-runtime64.so*`), stay under that project's license.
+- The container images built from this repo contain many other projects, each
+  under its own license.
+
+Where a file or directory carries its own license notice, that notice applies to
+it instead of the MIT License.
