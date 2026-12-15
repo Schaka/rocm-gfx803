@@ -37,7 +37,7 @@ if grep -q 'defined(__GFX8__)' "$TARGET"; then
     exit 0
 fi
 
-patch -p1 -d "$SRC" --batch < "$PATCH"
+patch -p1 -d "$SRC" --batch --fuzz=0 < "$PATCH"
 
 if ! grep -q 'defined(__GFX8__)' "$TARGET"; then
     echo "FATAL: defined(__GFX8__) marker not found after patch reported success" >&2

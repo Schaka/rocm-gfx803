@@ -25,7 +25,7 @@ if grep -q "$MARKER" "$TARGET"; then
     exit 0
 fi
 
-patch -p1 -d "$SRC" --batch < "$PATCH"
+patch -p1 -d "$SRC" --batch --fuzz=0 < "$PATCH"
 
 if ! grep -q "$MARKER" "$TARGET"; then
     echo "FATAL: $MARKER marker not found after patch reported success" >&2
