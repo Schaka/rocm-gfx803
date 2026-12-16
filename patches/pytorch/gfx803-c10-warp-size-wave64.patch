@@ -15,7 +15,7 @@ NVIDIA stay 32.
 
 --- a/torch/headeronly/macros/Macros.h
 +++ b/torch/headeronly/macros/Macros.h
-@@ -386,11 +386,11 @@ static __device__ inline int C10_WARP_SIZE_INTERNAL() {
+@@ -387,11 +387,11 @@ static __device__ inline int C10_WARP_SIZE_INTERNAL() {
  #else // __SPIRV__
  static __device__ inline constexpr int C10_WARP_SIZE_INTERNAL() {
 -#if defined(__GFX9__)
