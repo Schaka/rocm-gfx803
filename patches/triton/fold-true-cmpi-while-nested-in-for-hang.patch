@@ -18,27 +18,41 @@ once. A trivial 5-iteration `while` with no data dependency hangs the same way
 inside the same `tl.range` loop. So the bug is the loop structure, not the
 kernel's arithmetic.
 
-The pass that breaks it is `TritonAMDFoldTrueCmpI` (`FoldTrueCmpIOp` in
-third_party/amd/lib/Analysis/RangeAnalysis.cpp). It replaces an `arith.cmpi` with
-a constant whenever `TritonIntegerRangeAnalysis` proves the comparison statically
-true or false. With `MLIR_ENABLE_DUMP=1`, the while's condition block reads
-`%1 = arith.cmpi eq, %done, %c0_i32; scf.condition(%1)` before this pass and
-`scf.condition(%true)` after it. The range analysis of triton 3.8 (675c59878)
-bounds its fixed point over loop-carried values by one number: the combined trip
-count of a loop and all its enclosing loops. With an outer trip count of 1, the
-analysis stops before the while's back-edge value from `scf.yield` is joined in.
-It sees
-the exit-condition operand only at its initial value and "proves" the comparison
-constant. `%true` means the loop never exits. `%false` means its body, including
-every store in it, never runs. Nothing in the pass is arch-specific, so the
-mechanism is not gfx803-specific. gfx803 is only where it was seen on hardware.
+With MLIR_ENABLE_DUMP=1 on the triton 3.8 build that ran on the card, the
+while's condition block read `%1 = arith.cmpi eq, %done, %c0_i32;
+scf.condition(%1)` before `TritonAMDFoldTrueCmpI` and `scf.condition(%true)`
+after it. `%true` means the loop never exits. `%false` would mean its body,
+including every store in it, never runs. That pass (`FoldTrueCmpIOp` in
+third_party/amd/lib/Analysis/RangeAnalysis.cpp) replaces an `arith.cmpi` with a
+constant whenever `TritonIntegerRangeAnalysis` proves the comparison statically
+true or false. Nothing in the pass is arch-specific, so gfx803 is only where the
+hang was seen on hardware.
+
+THE MECHANISM IS UNCONFIRMED. Best guess: the hang is real and refusing the fold
+removes it, but the range analysis is not the cause the source suggests.
+- In RangeAnalysis.cpp at 675c59878, at v3.8.0 and at this commit, a `scf.while`
+  has no static trip count, so `getTotalLoopTripCount` counts it as
+  `kDefaultMaxTripCount + 1` (1025) times the counts of its enclosing loops.
+  Above 1024, `visitRegionSuccessors` joins the maximum range into the while's
+  loop-carried values, and the exit comparison cannot be proven constant. By
+  that reading the analysis does not fold this condition, whatever the trip
+  count of the enclosing `for`.
+- Compiling the repro's shape for AMD targets with the released triton 3.8.0 and
+  3.9.0 wheels never folded it. The check covered seven kernel shapes (constant,
+  loaded and flag-controlled exit conditions, a binary-search loop, nested
+  `for`s) on gfx906, gfx90a, gfx942 and gfx1100, and compared the module before
+  and after `TritonAMDFoldTrueCmpI` in the MLIR_ENABLE_DUMP output. The 3.8.0
+  wheel carries the same RangeAnalysis.cpp as 675c59878, so it does not
+  reproduce the fold the card's build showed. gfx803 itself was not checked:
+  the wheel's pass pipeline fails for it, and for gfx900, before the dump ends.
+- So either the card's build differed from the wheels in a way that matters
+  (local patches, a different LLVM), or the hang has another cause, and this
+  guard changed something else on the way. Which one is unknown.
 
 This commit contains upstream 236bc7af2 ("[AMD] Fix under-approximated
-loop-carried ranges in range analysis"), which reworks that trip-count budget.
+loop-carried ranges in range analysis"), which reworks the trip-count budget.
 Its regression tests cover nested `scf.for` loops and a dynamic one-trip loop,
-not a `scf.while` inside a `scf.for` with a trip count of 1. Whether the analysis
-still folds this case wrongly at this commit is open. The repro below, run once
-with this patch and once without it, answers that.
+not a `scf.while` inside a `scf.for` with a trip count of 1.
 
 WHAT
 ----
@@ -67,6 +81,18 @@ Repro to run on this commit, on gfx803, once with this patch and once without:
 2. vLLM's `apply_top_k_top_p_triton(logits, k, p)` at batch 8 and vocab 151936.
    It must return, and the GPU must go back to idle.
 Watch dmesg for `ring gfx timeout` during both runs.
+
+What each outcome means:
+- The unpatched build returns correctly: the hang does not exist on triton 3.9,
+  and the patch can go.
+- The unpatched build hangs and the patched one does not: the patch is needed.
+  Rerun the first repro with MLIR_ENABLE_DUMP=1 and read `scf.condition` before
+  and after `TritonAMDFoldTrueCmpI`. If it becomes a constant, the analysis
+  folds a loop the source reading says it must not, and the guard is the fix
+  at the right place. If it stays `%1`, the pass is not the cause, and the
+  guard works by an effect that nobody has identified. Then the real cause
+  still has to be found.
+- Both hang: the patch is not the fix.
 
 diff --git a/third_party/amd/lib/Analysis/RangeAnalysis.cpp b/third_party/amd/lib/Analysis/RangeAnalysis.cpp
 index 7c6547af2..3402230b3 100644

@@ -12,7 +12,7 @@ applies to triton-lang/triton `0a6e13e6e31f18fa75a17ac72dee0dd1bcb507b8`
 | --- | --- |
 | `gfx803-isa-family.patch` | Adds `ISAFamily::GCN3` (gfx801-gfx810) to triton's AMD backend: the enum value, the family mapping, and the wave64 warp size. |
 | `apply-gfx803-isa-family.sh` | Applies the patch and verifies it. |
-| `fold-true-cmpi-while-nested-in-for-hang.patch` | Fixes a GPU hang. When a `while` loop sits inside a `for` loop with trip count 1, `TritonAMDFoldTrueCmpI` folds the exit condition of the `while` loop to a constant. The result is an infinite loop or a zero-iteration loop. The mechanism is not gfx803-specific. Only gfx803 hardware showed it. |
+| `fold-true-cmpi-while-nested-in-for-hang.patch` | Stops `TritonAMDFoldTrueCmpI` from folding the exit condition of a `scf.while` to a constant. A `while` inside a `for` loop with trip count 1 hung the GPU on triton 3.8, and the card's IR dump showed that fold. The fold could not be reproduced with released triton wheels, and the source says the range analysis should not fold it, so the cause is unconfirmed. Whether the hang exists on 3.9 is not verified on hardware. The patch header says what each outcome of the repro means. The mechanism is not gfx803-specific. Only gfx803 hardware showed the hang. |
 | `apply-fold-true-cmpi-while-nested-in-for-hang.sh` | Applies the patch and verifies it. Independent of the other two patches. |
 | `gfx803-vdot-gate.patch` | Emits `llvm.amdgcn.fdot2`/`sdot4` only on targets that have v_dot. Without it, an fp16 or i8 `tl.dot` is a fatal LLVM abort on gfx803, and no vLLM engine can start. |
 | `apply-gfx803-vdot-gate.sh` | Applies the patch and verifies it. Requires `gfx803-isa-family.patch` first. |
