@@ -1,0 +1,109 @@
+MIOpen 3.6.2 (rocm-libraries 8faffed0, projects/miopen): spatial batch-norm
+training, variant 1, reads inside one channel plane when H*W is not a
+multiple of 4.
+
+WHY
+---
+For NCHW tensors with H*W > 1024 (and N*H*W below 32M) MIOpen runs variant 1
+of its spatial batch-norm training kernels: one workgroup per channel, which
+loops over the flattened N*H*W of that channel. Two loops of it go wrong when
+H*W is not a multiple of 4. Both are in architecture-independent kernel
+source and show on every GPU.
+
+Forward training (src/kernels/MIOpenBatchNormFwdTrainSpatial.cpp): for
+H*W >= 4096 the mean and variance loop reads four elements at a time, lane l
+starting at 4*l and stepping over N*H*W. When H*W is not a multiple of 4 the
+last read of a plane runs into the next channel's plane and the next plane's
+reads start out of step, so the mean, the variance and with them the output
+are wrong.
+
+Backward with recomputed statistics, that is without saved mean and inverse
+variance (src/kernels/MIOpenBatchNormBwdSpatial.cpp, MIO_BN_USESAVED == 0,
+H*W >= 4096): the kernel already reads one element per lane when H*W is not a
+multiple of 4 (read_size 1) and strides by one element per lane, but each
+lane still starts at 4*l and the remainder at 4*l past the last full stride.
+Elements at positions that are not a multiple of 4 are never read and others
+are read several times, so the recomputed mean and variance are wrong and dx
+and dscale with them. The dscale/dbias loop of the same kernel starts at
+l * read_size and is right. PyTorch passes saved statistics and does not reach
+this loop; direct MIOpen callers that pass none do.
+
+WHAT
+----
+Forward: the four-element loop runs only when H*W is a multiple of 4; the
+existing scalar loop reads the other shapes. Backward: the recomputed
+statistics loop and its remainder start at l * read_size, as the dscale/dbias
+loop does. Shapes with H*W a multiple of 4 compile to the same code as
+before.
+
+Verified on real hardware by spy1134 in https://github.com/spy1134/rocm-gfx803,
+the repository this patch comes from: an RX 590 (gfx803), MIOpen built from
+this tree with that repository's compiler and bind-mounted into its ROCm 10.2
+image (phase A4, its docs/migration/results/a4.md):
+
+  tools/gate/miopen/bn_fwd_train (forward training against float64; 11 shapes)
+    without this patch : 6 wrong, every shape with H*W >= 4096 and
+                         H*W % 4 != 0 (1x16x65x65: output error 5.6e-4,
+                         saved inverse variance 1.1e-3; 1x1x65x66: mean 2.2e-2)
+    with this patch    : 11 of 11 within 3.7e-7
+  tools/correctness-suite/bn_bwd_sweep (backward against float64; 45 shapes,
+  saved and recomputed statistics)
+    without this patch : 3 wrong, the recomputed-statistics cases with
+                         H*W >= 4096 and H*W % 4 != 0 (2x16x65x65,
+                         1x3x65x65, 1x3x1x4097: dx error up to 0.25, dscale
+                         up to 0.30)
+    with this patch    : 90 of 90 right (the 1x1x1x1 cases are rejected by
+                         MIOpen, as PyTorch rejects them)
+  MIOpenDriver bnorm -F 0 -b 1 -V 1, 30 commands (tools/gate/miopen/bn_drv.sh)
+    without this patch : 5 fail (-s 0 at 65x65, 2x3x129x129, 65x66, 65x67)
+    with this patch    : 30 of 30 pass
+
+In the base image built with this patch (phase A5, its
+docs/migration/results/a5.md):
+bn_fwd_train 11 of 11, bn_bwd_sweep 90 of 90, bn_drv.sh 30 of 30.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
+
+diff --git a/src/kernels/MIOpenBatchNormBwdSpatial.cpp b/src/kernels/MIOpenBatchNormBwdSpatial.cpp
+index 87d001f..0d69819 100644
+--- a/src/kernels/MIOpenBatchNormBwdSpatial.cpp
++++ b/src/kernels/MIOpenBatchNormBwdSpatial.cpp
+@@ -422,8 +422,11 @@ struct MIOpenBatchNormBwdSpatialHIPImpl<1, FpType, FpPrecType, FpAccumType>
+         FpPrecType variance = 0;
+         if constexpr(!mio_config::layout_nhwc && mio_bn_config::hw >= 4096)
+         {
++            // BN_SPATIAL_VARIANT1_UNALIGNED_HW: each lane reads read_size elements
++            // (1 when H*W is not a multiple of 4), so its first element and the
++            // remainder offset are lid * read_size, as in the dscale/dbias loop.
+             fp_prec_read_vec_type read4;
+-            for(unsigned int k = lid << 2; k < less4; k += grprd)
++            for(unsigned int k = lid * read_size; k < less4; k += grprd)
+             {
+                 read4 = cast<fp_prec_read_vec_type>(
+                     *(reinterpret_cast<const fp_read_vec_type*>(x_in + getTensorIndex(k))));
+@@ -435,7 +438,7 @@ struct MIOpenBatchNormBwdSpatialHIPImpl<1, FpType, FpPrecType, FpAccumType>
+             {
+                 if(lid < rem4)
+                 {
+-                    unsigned int index = getTensorIndex((lid << 2) + less4);
++                    unsigned int index = getTensorIndex((lid * read_size) + less4);
+                     if(index + read_size - 1 < mio_bn_config::nchw)
+                     {
+                         read4 = cast<fp_prec_read_vec_type>(
+diff --git a/src/kernels/MIOpenBatchNormFwdTrainSpatial.cpp b/src/kernels/MIOpenBatchNormFwdTrainSpatial.cpp
+index 38247e4..d1c4366 100644
+--- a/src/kernels/MIOpenBatchNormFwdTrainSpatial.cpp
++++ b/src/kernels/MIOpenBatchNormFwdTrainSpatial.cpp
+@@ -231,7 +231,11 @@ struct MIOpenBatchNormFwdTrainSpatialImpl<1, FpType, FpPrecType, FpAccumType>
+ 
+         __syncthreads();
+ 
+-        if constexpr(!mio_config::layout_nhwc && mio_bn_config::hw >= 4096)
++        // BN_SPATIAL_VARIANT1_UNALIGNED_HW: the four-element reads step over the
++        // flattened N*H*W, so they stay inside one channel plane only when H*W
++        // is a multiple of 4; otherwise the scalar loop below reads the plane.
++        if constexpr(!mio_config::layout_nhwc && mio_bn_config::hw >= 4096 &&
++                     mio_bn_config::hw % 4 == 0)
+         {
+             using fp_type4 = typename mapped_vector_type<FpType, 4>::type;
+             fp_type4 read4;

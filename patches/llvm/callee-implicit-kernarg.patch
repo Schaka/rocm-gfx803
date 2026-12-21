@@ -1,0 +1,122 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): callees read implicit
+kernel arguments through the implicit-argument pointer
+
+Verified on real hardware by spy1134 in
+https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
+RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A3,
+its docs/migration/results/a3.md):
+tools/gate/compiler/kernarg.hip, built with the image's hipcc: a non-inlined
+function that makes a generic pointer to its own stack returns the right sum
+in 256 of 256 lanes, and a non-inlined __builtin_trap() ends the process with
+HSA_STATUS_ERROR_EXCEPTION (code 0x1016) and a trap interrupt, no VM fault.
+The same program built with the stock 10.2 compiler ends in a GPU memory
+fault at address 0 (VM fault at page 0, read from TC4). hipRTC through the
+rebuilt comgr reads the aperture through s[8:9] (this repository's
+patches/llvm/check-comgr.sh). Not run as a check of its own: PyTorch's mixed
+fp16/fp32 elementwise ops (the PyTorch OpInfo sweeps of that repository's
+docs/migration/results/a6.md run them).
+
+Generic (all pre-gfx9 targets with code object v5 or later; gfx803 is where it
+was found and tested). The same code is in llvm-project main.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
+for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
+patch) needs no card and runs in every build of the llvm and python-base
+targets.
+
+WHY
+---
+On gfx6-gfx8 a few values that gfx9 and newer read from hardware come from
+the kernel's implicit arguments: the queue pointer the trap handler expects
+in s[0:1] at s_trap, and the private and shared aperture bases needed to turn
+a stack or LDS address into a generic pointer. loadImplicitKernelArgument
+computes their address with lowerKernArgParameterPtr, which in a function
+that is not a kernel has no kernel-argument pointer and returns the bare
+offset. The callee then loads the queue pointer from address 0xc8 and the
+apertures from 0xc0 and 0xc4. With the shipped ROCm 10.2 compiler, a
+non-inlined function that casts an LDS address to a generic pointer, and one
+that calls llvm.trap, compile for gfx803 (default code object v6) to:
+
+  s_mov_b64 s[4:5], 0xc4
+  s_load_dword s6, s[4:5], 0x0
+  ...
+  s_mov_b64 s[4:5], 0xc8
+  s_load_dwordx2 s[0:1], s[4:5], 0x0
+  s_trap 2
+
+The kernel already passes the implicit-argument pointer to such a callee (in
+s[8:9]; AMDGPUAttributor keeps it live for trap and llvm.amdgcn.implicitarg.ptr
+users), and the llvm.amdgcn.implicitarg.ptr intrinsic already reads it there
+in non-entry functions; only this lowering ignores it.
+
+What breaks without the patch on gfx803 (measured with ROCm 6.4.4, whose
+compiler has the same lowering):
+- A failed assert() (__assert_fail is not inlined) prints its message and
+  then ends with "Memory access fault ... on address (nil)" instead of the
+  trap report.
+- PyTorch's mixed fp16/fp32 binary elementwise ops (torch.maximum, atan2,
+  mse_loss, gelu_backward, ...) fault whenever the element count is not a
+  multiple of 16384: the last, partial block runs a non-inlined
+  elementwise_kernel_helper whose prologue makes a generic pointer to its
+  stack from the private base read at 0xc0.
+- Any non-inlined function that casts a stack or LDS address to a generic
+  pointer faults.
+
+To reproduce: a __attribute__((noinline)) device function that calls
+__builtin_trap(), or that casts the address of a __shared__ or local array to
+a generic pointer; its assembly shows a scalar load from a constant base
+(0xc0, 0xc4 or 0xc8) instead of from s[8:9]. On the card, the non-inlined
+stack-pointer cast faults and the failed assert() faults at address 0.
+
+WHAT
+----
+In loadImplicitKernelArgument, a non-entry function takes the base from its
+IMPLICIT_ARG_PTR input and subtracts the FIRST_IMPLICIT offset (the offset
+getImplicitParameterOffset adds is relative to the start of the kernel
+arguments; a callee's explicit argument size is 0). The memory operand keeps
+the kernarg-segment pointer info it had, because the load still reads the
+kernel's argument segment. Kernels are unchanged. The GlobalISel path
+(AMDGPULegalizerInfo) has the same flaw and is not changed here; HIP selects
+with SelectionDAG.
+
+With the patch the same callees compile to `s_load_dword s6, s[8:9], 0xc4`
+and `s_load_dwordx2 s[0:1], s[8:9], 0xc8`. LDS casts in callees also need
+gfx8-flat-lds-m0.patch, which applies after this one.
+
+diff --git a/llvm/lib/Target/AMDGPU/SIISelLowering.cpp b/llvm/lib/Target/AMDGPU/SIISelLowering.cpp
+index 2bae33293..d05782223 100644
+--- a/llvm/lib/Target/AMDGPU/SIISelLowering.cpp
++++ b/llvm/lib/Target/AMDGPU/SIISelLowering.cpp
+@@ -9276,10 +9276,29 @@ SITargetLowering::loadImplicitKernelArgument(SelectionDAG &DAG, MVT VT,
+                                              const SDLoc &DL, Align Alignment,
+                                              ImplicitParameter Param) const {
+   MachineFunction &MF = DAG.getMachineFunction();
++  const SIMachineFunctionInfo *Info = MF.getInfo<SIMachineFunctionInfo>();
+   uint64_t Offset = getImplicitParameterOffset(MF, Param);
+-  SDValue Ptr = lowerKernArgParameterPtr(DAG, DL, DAG.getEntryNode(), Offset);
+-  MachinePointerInfo PtrInfo =
+-      getKernargSegmentPtrInfo(DAG.getMachineFunction());
++  SDValue Ptr;
++  if (Info->isEntryFunction()) {
++    Ptr = lowerKernArgParameterPtr(DAG, DL, DAG.getEntryNode(), Offset);
++  } else {
++    // A callee has no kernarg segment pointer; lowerKernArgParameterPtr would
++    // return the bare offset, i.e. a load from a null base. The implicit
++    // arguments are reached through the incoming implicitarg_ptr, which
++    // AMDGPUAttributor keeps live for functions that trap or cast LDS/scratch
++    // to flat under code object v5 and later.
++    MVT PtrVT = getPointerTy(DAG.getDataLayout(), AMDGPUAS::CONSTANT_ADDRESS);
++    SDValue ImplicitArgPtr = getPreloadedValue(
++        DAG, *Info, PtrVT, AMDGPUFunctionArgInfo::IMPLICIT_ARG_PTR);
++    // getImplicitParameterOffset is relative to the kernarg segment start;
++    // the callee's explicit kernarg size is 0, so FIRST_IMPLICIT is the
++    // bias that separates the two bases.
++    Ptr = DAG.getObjectPtrOffset(
++        DL, ImplicitArgPtr,
++        TypeSize::getFixed(Offset -
++                           getImplicitParameterOffset(MF, FIRST_IMPLICIT)));
++  }
++  MachinePointerInfo PtrInfo = getKernargSegmentPtrInfo(MF);
+   return DAG.getLoad(
+       VT, DL, DAG.getEntryNode(), Ptr, PtrInfo.getWithOffset(Offset), Alignment,
+       MachineMemOperand::MODereferenceable | MachineMemOperand::MOInvariant);

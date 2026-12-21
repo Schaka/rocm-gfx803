@@ -1,0 +1,75 @@
+MIOpen 3.6.2 (rocm-libraries 8faffed0, projects/miopen): the fused direct
+convolution solver does not take grouped convolutions.
+
+WHY
+---
+fusion::ConvHipDirectFwdFused (src/solver/conv_hip_dir2Dfwd_fused.cpp) runs a
+convolution fused with bias, batch norm or an activation in one kernel,
+MIOpenConvUniBatchNormActiv in src/kernels/MIOpenConvDirBatchNormActivHip.cpp.
+Its applicability check delegates to the plain solver ConvHipDirectFwd, which
+accepts grouped convolutions, but the fused kernel has no group support: it
+indexes the weights as if every filter spanned all input channels
+(MLO_N_INPUTS * MLO_FILTER_SZ per filter), while a grouped weights tensor
+holds C/G channels per filter. A grouped or depthwise convolution run through
+a fusion plan therefore reads up to G times past the end of the weights
+buffer: a GPU page fault when the read leaves the allocation, and a wrong
+result when it does not. The plain kernel of ConvHipDirectFwd
+(MIOpenConvDirUniHip.cpp) handles groups and is right on the same shapes.
+ConvHipDirectFwd is applicable on gfx8, gfx90x and gfx103x only, so the fused
+path reaches these GPUs; the kernel itself is architecture-independent.
+
+ONNX Runtime's ConvActivationFusion and MIGraphX build such fusion plans; a
+depthwise 3x3 convolution with 240 groups faulted on the first execute on
+ROCm 6.4.4, where the same kernel was OpenCL C (MIOpenConvDirBatchNormActiv.cl
+under ConvOclDirectFwdFused).
+
+WHAT
+----
+ConvHipDirectFwdFused::IsApplicable rejects a convolution with a group count
+other than 1. The fusion plan then fails to compile and the caller runs the
+operations separately; grouped convolutions on their own keep
+ConvHipDirectFwd.
+
+Verified on real hardware by spy1134 in https://github.com/spy1134/rocm-gfx803,
+the repository this patch comes from: an RX 590 (gfx803), MIOpen built from
+this tree with that repository's compiler and bind-mounted into its ROCm 10.2
+image (phase A4, its docs/migration/results/a4.md), with
+tools/gate/miopen/fusion_grouped (convolution + bias + ReLU through a fusion
+plan against a float64 host reference; the weights buffer is followed by NaN,
+so an out-of-bounds read shows as NaN instead of a fault):
+
+  without this patch : the 4 grouped shapes (depthwise 240 groups, 2, 4 and
+                       8 groups, 3x3 and 5x5) compile and return NaN
+  with this patch    : the 4 grouped plans are not fused; the 3 plain shapes
+                       are fused and right (error at most 5.6e-7)
+
+ConvHipDirectFwd alone, forced by MIOPEN_DEBUG_FIND_ONLY_SOLVER, is right on
+5 grouped shapes (2 to 240 groups) in tools/correctness-suite
+(shapes/ConvHipDirectFwd.txt), so its groups stay enabled.
+
+In the base image built with this patch (phase A5, its
+docs/migration/results/a5.md),
+fusion_grouped gives the same result: grouped plans not fused, plain 3x3 and
+5x5 plans fused and right.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
+
+diff --git a/src/solver/conv_hip_dir2Dfwd_fused.cpp b/src/solver/conv_hip_dir2Dfwd_fused.cpp
+index 2df7313..2ab4291 100644
+--- a/src/solver/conv_hip_dir2Dfwd_fused.cpp
++++ b/src/solver/conv_hip_dir2Dfwd_fused.cpp
+@@ -85,6 +85,14 @@ bool ConvHipDirectFwdFused::IsApplicable(const FusionContext& context,
+     const auto conv_problem = problem.GetConvProblem(0, miopen::conv::Direction::Forward);
+     if(!conv_problem.IsFp32())
+         return false;
++    // CONV_DIRECT_FWD_GROUPED_OOB_PATCH: the fused kernel
++    // (MIOpenConvDirBatchNormActivHip.cpp) has no group support. It indexes
++    // the weights as if every filter spanned all input channels, while a
++    // grouped weights tensor holds C/G channels per filter, so a grouped
++    // convolution reads past the end of the weights buffer. The plain kernel
++    // of ConvHipDirectFwd handles groups.
++    if(conv_problem.GetGroupCount() != 1)
++        return false;
+     const auto conv_ctx = context.GetConvContext(conv_problem);
+     return conv::ConvHipDirectFwd{}.IsApplicable(conv_ctx, conv_problem);
+ }

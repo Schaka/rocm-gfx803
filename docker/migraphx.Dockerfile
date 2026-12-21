@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # MIGraphX built from source into /opt/rocm. No prebuilt package exists for
-# gfx803. Two gfx803 patches fix build breaks that only appear with hipBLASLt and
-# MLIR off, both of which are required here. See patches/migraphx/.
+# gfx803.
 #
 # pytorch, ort and final all inherit this target's whole /opt/rocm, so it has to
 # carry every earlier component's fix.
@@ -19,9 +18,9 @@ COPY --from=rocblas /opt/rocm /opt/rocm
 RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
     /gfx803-line verify /opt/rocm "${GFX803_LINE}"
 
-# Only the library files from miopen and rocsolver, never their whole trees:
-# both of those start from an earlier point in the chain, so copying their
-# /opt/rocm wholesale would revert rocBLAS back to stock.
+# Only the library files from miopen, rocsolver and rocsparse, never their
+# whole trees: each of those starts from an earlier point in the chain, so
+# copying its /opt/rocm wholesale would revert rocBLAS back to stock.
 #
 # The source and destination are /opt/rocm/${ROCM_CORE}/lib, not /opt/rocm/lib,
 # because /opt/rocm/lib is a symlink to /etc/alternatives/rocm-lib and a COPY
@@ -31,6 +30,7 @@ RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
 # follow it.
 COPY --from=miopen /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsolver /opt/rocm/${ROCM_CORE}/lib/librocsolver.so.* /opt/rocm/${ROCM_CORE}/lib/
+COPY --from=rocsparse /opt/rocm/${ROCM_CORE}/lib/librocsparse.so.* /opt/rocm/${ROCM_CORE}/lib/
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake ninja-build build-essential pkg-config ccache \
@@ -51,7 +51,6 @@ RUN uv venv /rbuild-venv --python 3.12 --seed \
 RUN --mount=type=cache,target=/root/.ccache,id=gfx803-rocm10-migraphx \
     --mount=type=bind,source=scripts/lib,target=/scripts/lib \
     --mount=type=bind,source=scripts/build/migraphx.sh,target=/scripts/build/migraphx.sh \
-    --mount=type=bind,source=patches/migraphx,target=/patches/migraphx \
     /scripts/build/migraphx.sh
 
 ARG GFX803_SOURCE_REV GFX803_PINS

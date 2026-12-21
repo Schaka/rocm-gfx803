@@ -44,9 +44,11 @@ for src in "$SELF_DIR"/*.cpp; do
     for b in $BETA_API_FILES; do
         [ "$name" = "$b" ] && extra="-DMIOPEN_BETA_API"
     done
+    libs="-lMIOpen"
+    [ "$name" = "wgm_sweep" ] && libs="-lrocblas"
     echo "building $name..."
     hipcc -O2 $extra -I"$ROCM_PATH/include" "$src" -o "$OUT/$name" \
-        -lMIOpen -lm -L"$ROCM_PATH/lib" -Wl,-rpath,"$ROCM_PATH/lib"
+        $libs -lm -L"$ROCM_PATH/lib" -Wl,-rpath,"$ROCM_PATH/lib"
     built=$((built + 1))
 done
 

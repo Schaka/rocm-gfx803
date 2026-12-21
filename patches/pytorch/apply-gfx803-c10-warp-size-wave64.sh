@@ -18,7 +18,7 @@ if [[ -z "$SRC" || ! -d "$SRC" ]]; then
     exit 1
 fi
 
-# 2.14 defines C10_WARP_SIZE in torch/headeronly/macros/Macros.h (c10/macros/
+# 2.14 and later define C10_WARP_SIZE in torch/headeronly/macros/Macros.h (c10/macros/
 # Macros.h just includes it); older lines carry it directly in c10/macros/Macros.h.
 TARGET=""
 if [[ -f "$SRC/torch/headeronly/macros/Macros.h" ]] \
@@ -37,7 +37,7 @@ if grep -q 'defined(__GFX8__)' "$TARGET"; then
     exit 0
 fi
 
-patch -p1 -d "$SRC" --batch < "$PATCH"
+patch -p1 -d "$SRC" --batch --fuzz=0 < "$PATCH"
 
 if ! grep -q 'defined(__GFX8__)' "$TARGET"; then
     echo "FATAL: defined(__GFX8__) marker not found after patch reported success" >&2

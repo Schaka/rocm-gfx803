@@ -1,0 +1,308 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): the
+rematerialization stage of the GCN scheduler reverts a region whose new
+schedule spills
+
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT), where it is
+patch 0007. The numbers 0001 to 0010 in this header follow that repository's
+order, which is also the order in which scripts/build/llvm.sh applies the
+patches here: 0001 callee-implicit-kernarg, 0002 gfx8-flat-lds-m0, 0003
+gfx8-dynamic-lds-align, 0004 gfx8-carry-add-sub-clamp, 0005
+gfx8-m0-preserved-across-calls, 0006 gfx8-no-i8-slp-vf, 0007
+sched-remat-revert-spilling-region, 0008 sched-revert-by-summed-excess, 0009
+gfx8-half-cast-cost, 0010 gfx8-mad24-shared-sdwa-extract. Paths under docs/ and
+tools/, and Dockerfile-Ollama, are in that repository. NOT YET RE-VERIFIED ON
+REAL HARDWARE in this repository's image.
+
+Verified on real hardware by spy1134, RX 590 (gfx803), for correctness: every base image
+built with this patch (phases R3 to R5, docs/migration/results/r3.md, r4.md
+and the R5 row of docs/migration/ROADMAP.md) passes the runtime, compiler,
+BLAS, MIOpen and PyTorch gate groups with their reference results, and every
+llama.cpp build compiled by it passes test-backend-ops against the CPU
+(22431 of 22431 on b12973, docs/migration/results/b9.md) with KL divergence
+at the level of the ROCm 6.4.4 stack. The speed figures below come from a
+libLLVM built with 0001-0006 and this patch, placed into the toolchain stage
+of an earlier build (phase R1, docs/migration/results/r1.md).
+
+Upstream: llvm/llvm-project 5eaa4e7e0d68 "[AMDGPU][Scheduler] Restore local
+spill rejection in occupancy mode" (#233979, October 2026), carried here
+unchanged, with its tests. Generic: the fault and the fix are in the GCN
+scheduler, not in gfx8 code; gfx803 shows it often because llama.cpp's
+quantized matrix kernels sit at the 128- and 256-VGPR occupancy steps there.
+
+WHY
+---
+When PreRARematStage rematerializes values to raise a function's occupancy,
+it re-schedules every region for the higher target and judges the result
+only as a whole: upstream cf60af88b4d3 (#177205) reverts all regions if the
+target is missed, and 7cc7a9412893 (#180646) made
+PreRARematStage::shouldRevertScheduling return false in that mode, so no
+single region is ever reverted. The global test reads DAG.MinOccupancy, which
+checkScheduling lowers only to max(WavesBefore, WavesAfter). A region whose
+new schedule drops to one wave and needs more registers than the file holds
+therefore never counts as missing the target; its schedule is kept, and the
+register allocator spills it. The ROCm 10.2 compiler has both commits.
+
+In llama.cpp b12734 built for gfx803 (the HIP build's flags, -O3), the stage
+rematerializes one value to move a region from 65 to 64 VGPRs (three to four
+waves), and the re-scheduled region needs 561 VGPRs; -debug-only=
+machine-scheduler shows "Occupancy before scheduling: 4, after 1" and no
+revert. The same kernels compile without spills with -mllvm
+-enable-misched=0 or with another scheduling strategy. VGPRs / scratch bytes
+per lane, ROCm 6.4.4 compiler -> ROCm 10.2 compiler:
+  mul_mat_q<IQ4_XS, 64, need_check=false>   128 / 128  ->  128 / 1856
+  mul_mat_q<IQ4_XS, 32, need_check=true>    128 / 124  ->  128 / 760
+  mul_mat_q<Q5_K, 32, need_check=true>      128 / 52   ->  128 / 1920
+  mul_mat_vec_q<IQ3_S, IQ4_XS or type 41, 7 or 8 columns>
+                                            about 136 / 0  ->  256 / 940-1244
+The IQ4_XS prompt matrix product takes 1,055 ms per call instead of 22.8 ms
+(m=4096, k=14336, n=512), and the same product for a batch of eight tokens
+12.3 ms instead of 0.87 ms.
+
+WHAT
+----
+PreRARematStage::shouldRevertScheduling returns
+GCNSchedStage::shouldRevertScheduling(WavesAfter) ||
+mayCauseSpilling(WavesAfter) in both modes, so a region whose new schedule
+lowers its occupancy or would spill gets the instruction order it had before
+re-scheduling, while the rematerializations stay; the global finalization
+still rolls the rematerializations back when the target is missed. Upstream
+removed the guard once dc34d163d8c9 (#192443) had moved the stage to the
+shared MIR rematerializer, which made per-region reverts safe again; the
+pinned tree already uses that rematerializer. The upstream test changes come
+along: one new MIR test that spills without the fix, and two tests whose
+expected order changes.
+
+patches/llvm/check-codegen.sh compiles the IR of the 8-column IQ4_XS
+kernel above (check-codegen-remat.ll) and tells the fixed compiler
+(0 bytes of scratch) from the stock one (1,232 bytes, 256 VGPRs).
+
+VERIFICATION
+Compile, every ggml-cuda kernel of llama.cpp b12734 (9,598 kernels, the HIP
+build's flags): kernels that need more scratch than with the 6.4.4 compiler
+333 with 0001-0006, 315 with this patch as well; the kernels listed above go
+to 0 bytes of scratch at 63-91 VGPRs; every kernel that needed less scratch
+than with the 6.4.4 compiler still does. In an AMDGPU-only build of the
+pinned tree with this patch, the three upstream tests and 125 of the 126
+scheduler and rematerialization tests pass; the other one needs llvm-strip,
+which that build lacks.
+RX 590, test-backend-ops perf MUL_MAT (m=4096, k=14336), microseconds per
+call, ROCm 6.4.4 / ROCm 10.2 / ROCm 10.2 with this patch:
+  IQ4_XS n=512   22,800 / 1,055,257 / 28,367
+  IQ4_XS n=8        874 /    12,263 /    476
+  IQ3_S  n=8      1,016 /    12,917 /    566
+Not cured by this patch: llama.cpp's Q2_K matrix kernels (their spills come
+from the SLP vectorizer's horizontal reductions, not from the scheduler) and
+the 256- to 576-wide flash-attention tile kernels.
+
+diff --git a/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp b/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp
+index 6a1250f..7f4711b 100644
+--- a/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp
++++ b/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp
+@@ -2252,9 +2252,8 @@ bool ClusteredLowOccStage::shouldRevertScheduling(unsigned WavesAfter) {
+ }
+ 
+ bool PreRARematStage::shouldRevertScheduling(unsigned WavesAfter) {
+-  // When trying to increase occupancy (TargetOcc == true) the stage manages
+-  // region reverts globally (all or none), so we always return false here.
+-  return !TargetOcc && mayCauseSpilling(WavesAfter);
++  return GCNSchedStage::shouldRevertScheduling(WavesAfter) ||
++         mayCauseSpilling(WavesAfter);
+ }
+ 
+ bool ILPInitialScheduleStage::shouldRevertScheduling(unsigned WavesAfter) {
+diff --git a/llvm/test/CodeGen/AMDGPU/machine-scheduler-rematerialization-scoring.mir b/llvm/test/CodeGen/AMDGPU/machine-scheduler-rematerialization-scoring.mir
+index 2abcb46..ea0aed2 100644
+--- a/llvm/test/CodeGen/AMDGPU/machine-scheduler-rematerialization-scoring.mir
++++ b/llvm/test/CodeGen/AMDGPU/machine-scheduler-rematerialization-scoring.mir
+@@ -432,8 +432,8 @@ body:             |
+   ; CHECK-NEXT:   [[V_CVT_I32_F64_e32_29:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 5, implicit $exec, implicit $mode
+   ; CHECK-NEXT:   [[V_CVT_I32_F64_e32_30:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 6, implicit $exec, implicit $mode
+   ; CHECK-NEXT:   [[V_CVT_I32_F64_e32_31:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 7, implicit $exec, implicit $mode
+-  ; CHECK-NEXT:   [[V_CVT_I32_F64_e32_32:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 8, implicit $exec, implicit $mode
+   ; CHECK-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_24]], implicit [[V_CVT_I32_F64_e32_25]], implicit [[V_CVT_I32_F64_e32_26]], implicit [[V_CVT_I32_F64_e32_27]], implicit [[V_CVT_I32_F64_e32_28]], implicit [[V_CVT_I32_F64_e32_29]], implicit [[V_CVT_I32_F64_e32_30]], implicit [[V_CVT_I32_F64_e32_31]]
++  ; CHECK-NEXT:   [[V_CVT_I32_F64_e32_32:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 8, implicit $exec, implicit $mode
+   ; CHECK-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_32]], implicit [[V_CVT_I32_F64_e32_]], implicit [[V_CVT_I32_F64_e32_1]], implicit [[V_CVT_I32_F64_e32_2]], implicit [[V_CVT_I32_F64_e32_3]], implicit [[V_CVT_I32_F64_e32_4]], implicit [[V_CVT_I32_F64_e32_5]], implicit [[V_CVT_I32_F64_e32_6]]
+   ; CHECK-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_7]], implicit [[V_CVT_I32_F64_e32_8]], implicit [[V_CVT_I32_F64_e32_9]], implicit [[V_CVT_I32_F64_e32_10]], implicit [[V_CVT_I32_F64_e32_11]], implicit [[V_CVT_I32_F64_e32_12]], implicit [[V_CVT_I32_F64_e32_13]], implicit [[V_CVT_I32_F64_e32_14]]
+   ; CHECK-NEXT:   S_BRANCH %bb.1
+diff --git a/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats-spills.mir b/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats-spills.mir
+new file mode 100644
+index 0000000..52c5e64
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats-spills.mir
+@@ -0,0 +1,61 @@
++# RUN: llc -mtriple=amdgpu9.00-amd-amdhsa -start-before=machine-scheduler -stop-after=greedy,2 -o - %s | FileCheck %s
++
++# Check that rematerialization for higher occupancy does not introduce spills.
++
++--- |
++  define amdgpu_kernel void @remat_occupancy_no_spill() #0 {
++    ret void
++  }
++
++  attributes #0 = { "amdgpu-waves-per-eu"="9,10" }
++...
++---
++name:            remat_occupancy_no_spill
++tracksRegLiveness: true
++machineFunctionInfo:
++  isEntryFunction: true
++  stackPtrOffsetReg: '$sgpr32'
++body:             |
++  ; CHECK-LABEL: name: remat_occupancy_no_spill
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   S_NOP 0, implicit-def %live16, implicit-def %live2
++  ; CHECK-NEXT:   %loaded:vreg_64 = DS_READ2_B32_gfx9 %live2.sub0, 0, 1, 0, implicit $exec :: (load (s64), align 4, addrspace 3)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.2(0x80000000)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   %value0:vreg_128 = GLOBAL_LOAD_DWORDX4 %loaded, 0, 0, implicit $exec :: (load (s128), addrspace 1)
++  ; CHECK-NEXT:   DS_WRITE_B128_gfx9 %live2.sub0, %value0, 32, 0, implicit $exec :: (store (s128), addrspace 3)
++  ; CHECK-NEXT:   %value1:vreg_128 = GLOBAL_LOAD_DWORDX4 %loaded, 16, 0, implicit $exec :: (load (s128), addrspace 1)
++  ; CHECK-NEXT:   DS_WRITE_B128_gfx9 %live2.sub0, %value1, 48, 0, implicit $exec :: (store (s128), addrspace 3)
++  ; CHECK-NEXT:   [[V_ADD_U32_e64_:%[0-9]+]]:vgpr_32 = V_ADD_U32_e64 16, %live2.sub0, 0, implicit $exec
++  ; CHECK-NEXT:   DS_WRITE_B32_gfx9 [[V_ADD_U32_e64_]], %loaded.sub0, 0, 0, implicit $exec :: (store (s32), addrspace 3)
++  ; CHECK-NEXT:   DS_WRITE_B32_gfx9 [[V_ADD_U32_e64_]], %loaded.sub1, 4, 0, implicit $exec :: (store (s32), addrspace 3)
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   S_NOP 0, implicit %live16, implicit %live2, implicit %loaded
++  ; CHECK-NEXT:   S_ENDPGM 0
++  bb.0:
++    successors: %bb.1
++
++    S_NOP 0, implicit-def %live16:vreg_512, implicit-def %live2:vreg_64
++    %loaded:vreg_64 = DS_READ2_B32_gfx9 %live2.sub0, 0, 1, 0, implicit $exec :: (load (s64), align 4, addrspace 3)
++    %address:vgpr_32 = V_ADD_U32_e64 16, %live2.sub0, 0, implicit $exec
++
++  bb.1:
++    successors: %bb.2
++
++    %value0:vreg_128 = GLOBAL_LOAD_DWORDX4 %loaded, 0, 0, implicit $exec :: (load (s128), addrspace 1)
++    DS_WRITE_B128_gfx9 %live2.sub0, %value0, 32, 0, implicit $exec :: (store (s128), addrspace 3)
++
++    %value1:vreg_128 = GLOBAL_LOAD_DWORDX4 %loaded, 16, 0, implicit $exec :: (load (s128), addrspace 1)
++    DS_WRITE_B128_gfx9 %live2.sub0, %value1, 48, 0, implicit $exec :: (store (s128), addrspace 3)
++    DS_WRITE_B32_gfx9 %address, %loaded.sub0, 0, 0, implicit $exec :: (store (s32), addrspace 3)
++    DS_WRITE_B32_gfx9 %address, %loaded.sub1, 4, 0, implicit $exec :: (store (s32), addrspace 3)
++
++  bb.2:
++    S_NOP 0, implicit %live16, implicit %live2, implicit %loaded
++    S_ENDPGM 0
++...
+diff --git a/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats.mir b/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats.mir
+index 8c9e4a5..617779e 100644
+--- a/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats.mir
++++ b/llvm/test/CodeGen/AMDGPU/machine-scheduler-sink-trivial-remats.mir
+@@ -352,8 +352,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.2(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_23:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 24, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_23]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_24]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.2:
+@@ -510,8 +510,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.2(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_23:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 24, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_23]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_24]], implicit [[V_CVT_I32_F64_e32_22]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.2:
+@@ -665,8 +665,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.2(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_23:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 24, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_23]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_24]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.2:
+@@ -678,8 +678,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.4(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_25:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 26, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_26:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 25, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_25]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_26:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 25, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_26]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.4:
+@@ -861,9 +861,9 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.2(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_22:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 24, implicit $exec, implicit $mode, implicit-def $m0
++  ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_22]]
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_23:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_24:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode
+-  ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_22]]
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_24]], implicit [[V_CVT_I32_F64_e32_23]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.2:
+@@ -876,8 +876,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.4(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_26:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 27, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_27:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 25, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_26]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_27:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 25, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_27]], implicit [[V_CVT_I32_F64_e32_25]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.4:
+@@ -4426,8 +4426,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.3(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_27:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 28, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_28:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 27, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_27]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_28:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 27, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_28]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.3:
+@@ -4691,8 +4691,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.3(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_31:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 32, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_32:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 31, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_31]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_32:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 31, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_32]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.3:
+@@ -4974,8 +4974,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.3(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_35:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 36, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_36:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 35, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_35]]
++  ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_36:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 35, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_36]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.3:
+@@ -8607,8 +8607,8 @@ body:             |
+   ; GFX908-NEXT:   successors: %bb.2(0x80000000)
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_22:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_F64_I32_e32_:%[0-9]+]]:vreg_64 = nofpexcept V_CVT_F64_I32_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_22]]
++  ; GFX908-NEXT:   [[V_CVT_F64_I32_e32_:%[0-9]+]]:vreg_64 = nofpexcept V_CVT_F64_I32_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_F64_I32_e32_]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.2:
+@@ -8760,8 +8760,8 @@ body:             |
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_22:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 23, implicit $exec, implicit $mode, implicit-def $m0
+   ; GFX908-NEXT:   [[V_CVT_I32_F64_e32_23:%[0-9]+]]:vgpr_32 = nofpexcept V_CVT_I32_F64_e32 24, implicit $exec, implicit $mode, implicit-def $m0
+-  ; GFX908-NEXT:   [[V_CVT_F64_I32_e32_:%[0-9]+]]:vreg_64 = nofpexcept V_CVT_F64_I32_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_I32_F64_e32_22]], implicit [[V_CVT_I32_F64_e32_23]]
++  ; GFX908-NEXT:   [[V_CVT_F64_I32_e32_:%[0-9]+]]:vreg_64 = nofpexcept V_CVT_F64_I32_e32 22, implicit $exec, implicit $mode
+   ; GFX908-NEXT:   S_NOP 0, implicit [[V_CVT_F64_I32_e32_]]
+   ; GFX908-NEXT: {{  $}}
+   ; GFX908-NEXT: bb.2:

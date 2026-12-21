@@ -1,0 +1,90 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): keep the clamp bit
+when folding a literal into a carry-out add/sub
+
+Verified on real hardware by spy1134 in
+https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
+RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A3,
+its docs/migration/results/a3.md):
+tools/gate/compiler/clamp.hip, built with the image's hipcc: saturating
+subtract of 1000 and add of 65536 right in 64 of 64 lanes (stock 10.2
+compiler: 28 and 16 of 64 wrong, 5 - 1000 = 4294966301);
+tools/correctness-suite/pytorch/rocprim_merge_sort_repro.hip with the image's
+rocPRIM headers: 0 keys out of order and 0 values wrong in all 15 cases
+(stock: wrong in 14 of 15, at 300,000 items 125,719 out of order and 263,830
+values wrong with the default configuration). In images built with this
+compiler: rocSPARSE csrsort 0 wrong rows at every row length from 1 to
+65,536 (docs/migration/results/a4.md); torch.sort and the merge-sort top-k
+paths right, torch.mode 39 of 39 (docs/migration/results/a6.md).
+
+Generic (subtargets with integer clamp but no carry-less VALU add/sub:
+gfx8; gfx803 is where it was found and tested). The same code is in
+llvm-project main.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
+for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
+patch) needs no card and runs in every build of the llvm and python-base
+targets.
+
+WHY
+---
+gfx8 has only the carry-out forms of the 32-bit VALU integer add and
+subtract (V_ADD_CO_U32, V_SUB_CO_U32, V_SUBREV_CO_U32), so instruction
+selection implements a saturating unsigned add or subtract (llvm.uadd.sat,
+llvm.usub.sat; InstCombine forms these from `a < b ? 0 : a - b` and the
+like) as the VOP3 form of that instruction with the clamp bit set. When the
+other operand is a 32-bit literal (not an inline constant), SIFoldOperands
+folds it in by shrinking the instruction to its VOP2 form, the only one that
+takes a literal on gfx8. VOP2 has no clamp bit and the fold does not check
+for one, so the result wraps instead of saturating. The shipped ROCm 10.2
+compiler turns llvm.usub.sat.i32(%x, 1000) into
+`v_subrev_u32_e32 v2, vcc, 0x3e8, v2` and llvm.uadd.sat.i32(%x, 65536) into
+`v_add_u32_e32 v2, vcc, 0x10000, v2`. SIInstrInfo::canShrink, which the
+other shrink paths use, refuses instructions with clamp set; this special
+case does not call it. gfx9 and later select the carry-less V_ADD_U32 /
+V_SUB_U32 for these and keep the clamp.
+
+rocPRIM's device merge sort (rocprim::merge_sort, behind thrust::sort and
+sort_by_key for keys that are not plain numbers: c10::Half in torch.sort and
+torch.mode, any struct key) is wrong because of this (measured with ROCm
+6.4.4 and rocPRIM 3.4.1). In the block-level merge of block_sort_merge,
+merge_path starts its search at `diag < input2_size ? 0 : diag - input2_size`.
+For a full tile, input2_size is the compile-time half-tile size, 128 or
+more, so for every thread in the first half of the tile the start wraps to
+about 4e9, the search is skipped and the thread merges from a wrapped LDS
+index. Every full tile the block-sort kernel produces is wrong (512 of 1,024
+values on the default configuration), and the merge passes after it inherit
+that. rocSPARSE's csrsort reaches the same code.
+
+Repro (hipcc -O2 --offload-arch=gfx803):
+
+  __global__ void k(const unsigned* in, unsigned* out) {
+      out[threadIdx.x] = __builtin_elementwise_sub_sat(in[threadIdx.x], 1000u); }
+
+in = 5 gives 4294966301 instead of 0; __builtin_elementwise_add_sat with a
+literal overflows to small numbers the same way.
+
+WHAT
+----
+The carry-op special case in SIFoldOperands::tryAddToFoldList declines the
+fold when the instruction has clamp set and restores the operand order, as
+its other declining path does. The literal stays in an SGPR and the VOP3
+instruction keeps its clamp: one s_movk_i32 or s_mov_b32 per such site.
+Instructions without clamp fold as before.
+
+diff --git a/llvm/lib/Target/AMDGPU/SIFoldOperands.cpp b/llvm/lib/Target/AMDGPU/SIFoldOperands.cpp
+index 2d1d3ad58..6c7188e85 100644
+--- a/llvm/lib/Target/AMDGPU/SIFoldOperands.cpp
++++ b/llvm/lib/Target/AMDGPU/SIFoldOperands.cpp
+@@ -980,7 +980,11 @@ bool SIFoldOperandsImpl::tryAddToFoldList(
+     if (!OpToFold.isOperandLegal(*TII, *MI, CommuteOpNo)) {
+       if ((Opc != AMDGPU::V_ADD_CO_U32_e64 && Opc != AMDGPU::V_SUB_CO_U32_e64 &&
+            Opc != AMDGPU::V_SUBREV_CO_U32_e64) || // FIXME
+-          (!OpToFold.isImm() && !OpToFold.isFI() && !OpToFold.isGlobal())) {
++          (!OpToFold.isImm() && !OpToFold.isFI() && !OpToFold.isGlobal()) ||
++          // The e32 form has no clamp bit, and on subtargets without the
++          // carry-less add/sub a saturating 32-bit add or sub is exactly this
++          // instruction with clamp set: shrinking it would make it wrap.
++          TII->hasModifiersSet(*MI, AMDGPU::OpName::clamp)) {
+         TII->commuteInstruction(*MI, false, OpNo, CommuteOpNo);
+         return false;
+       }

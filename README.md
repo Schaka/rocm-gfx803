@@ -37,11 +37,12 @@ and patch history.
 
 The link between the two repos runs one way. The mainline docs point here for
 gfx803. This repo does not track or copy the mainline per-architecture matrix.
-The versions do follow the mainline release track. The MIGraphX and PyTorch pins
-match what the mainline repo's `release.yml` ships for the same ROCm line:
-MIGraphX `release/rocm-rel-<major.minor>`, and PyTorch `2.14.0` /
-`release/2.14`. So gfx803 does not silently lag the supported line it came from.
-ORT is `v1.31.1`, from the `rel-1.31.1` branch of ROCm's fork, because
+The versions follow AMD's release track, so gfx803 does not silently lag the
+supported line it came from. MIGraphX follows `release/rocm-rel-<major.minor>`.
+If AMD cuts no MIGraphX branch for a release, the pin is the exact commit that
+AMD's MIGraphX package names. PyTorch is ROCm/pytorch `release/2.15`, the newest
+release branch, with triton at the exact commit that branch pins. ORT is
+`v1.31.1`, from the `rel-1.31.1` branch of ROCm's fork, because
 `github.com/microsoft/onnxruntime` does not exist any more.
 
 ## Status
@@ -49,19 +50,21 @@ ORT is `v1.31.1`, from the `rel-1.31.1` branch of ROCm's fork, because
 ROCm 10.x (this repo's root) is the only line, under active development. The
 image carries the whole ROCm 10.x stack, at the release that `ROCM_VERSION` in
 `docker-bake.hcl` names, built from source: ROCr and the CLR runtime, rocBLAS,
-MIOpen, rocSOLVER, MIGraphX, PyTorch, ONNX Runtime and Triton. The gfx803 vLLM
+MIOpen, rocSOLVER, rocSPARSE, MIGraphX, PyTorch, ONNX Runtime and Triton. The
+base image's AMDGPU code generator, comgr and `ockl.bc` are rebuilt with gfx8
+patches, and every component compiles its gfx803 code with them. The gfx803 vLLM
 fork is installed beside them. Everything is on its default path, and the
 environment the card needs is already set (`LD_PRELOAD` for the rocBLAS sgemm
 shim, `PYTHONPATH` for amdsmi, `HSA_OVERRIDE_GFX_VERSION`), so a container started
 from the image imports and runs any of it with no further setup.
 
 `tools/imgvalidate.sh` passed on the card (RX 470) with the ROCm 10.1 image on
-2026-10-06. The card is a dispatch agent, and `verify.py` passes. Every
-coherence probe shows zero anomalies, and the control with the fence off
-reproduces the fault. The fp16 GEMM and convolution sweep passes 27 of 27 with
-and without the SGEMM shim. The triton dot canary passes for fp16, bf16, fp32
-and int8, and the torch op suite passes 202 of 202. The kernel log shows no GPU
-fault, reset or ring timeout.
+2026-10-06. No ROCm 10.2 image has run on a card yet. The card is a dispatch
+agent, and `verify.py` passes. Every coherence probe shows zero anomalies, and
+the control with the fence off reproduces the fault. The fp16 GEMM and
+convolution sweep passes 27 of 27 with and without the SGEMM shim. The triton
+dot canary passes for fp16, bf16, fp32 and int8, and the torch op suite passes
+202 of 202. The kernel log shows no GPU fault, reset or ring timeout.
 
 `tools/imgvalidate.sh` is the first check for an image built from a new pin.
 Each patch header names the repro for its own fix. A header that says NOT YET
@@ -72,10 +75,13 @@ ran on ROCm 10.0.
 Where each part is documented:
 
 - The image as a whole, on the card: `tools/imgvalidate.sh <image-tag>`.
-- Triton, and the four patches that make it work on gfx803:
+- Triton, and the three patches that make it work on gfx803:
   `patches/triton/README.md`.
 - Building vLLM, running it inside the image, and its engine check:
   `vllm/BUILD.md`. Findings and measured numbers: `vllm/NOTES.md`.
+- The compiler: `patches/llvm/`. Each patch header states the wrong code that
+  the stock compiler generates for gfx8, and `patches/llvm/check-codegen.sh`
+  shows it on a probe that needs no card.
 - The ROCm stack and kernel-side fixes: `patches/*/`, each patch header stating
   the fault it removes and the evidence for it.
 - Pins, provenance and the tag scheme: "Component images, pins, and line
@@ -96,8 +102,22 @@ restores the AQL ring's double mapping for GFXIP 7 and 8. It raises the queue
 from 64 packets to 131072, which is 2048 times the unpatched cap, and the build
 applies it automatically, so there is no host action to take. It requires a
 kernel that does NOT carry `REFERENCE-amdkfd-gfx7-8-queue-size-writeback`, and it
-must not be combined with `graph-replay-queue-size-cap.patch`. With it,
-`graph-replay-batch-chunk-deadlock.patch` is not needed.
+must not be combined with `graph-replay-queue-size-cap.patch`.
+
+Keep the driver's compute-wave save and restore on: `cat
+/sys/module/amdgpu/parameters/cwsr_enable` must print 1, which is the default.
+A kernel that traps, such as a failed device-side assert, halts its wave. The
+driver can then remove that process's queues only by saving the halted wave.
+With CWSR off it cannot, and after its preemption timeout it resets the whole
+GPU, so every ROCm process on the card loses its work. spy1134 measured this
+on an RX 590 (https://github.com/spy1134/rocm-gfx803, docs/FINDINGS.md).
+
+Host copies run as blit kernels by default. `HSA_ENABLE_SDMA=1` moves them to
+the SDMA engine (`patches/rocm-systems/gfx8-sdma-blit.patch`), so that a copy
+on one stream overlaps a kernel on another. If you set it, set
+`ROC_CPU_WAIT_FOR_SIGNAL=1` too. The patch header says why: without it, a
+second ROCm process on the card can make the SDMA engine wait forever, and the
+driver then resets the card.
 
 ### vLLM on gfx803
 
@@ -171,6 +191,14 @@ enough.
   `scripts/git-pin.sh` fetches that commit with `--depth 1` instead of cloning
   full history. The resolved set is recorded in the image marker.
 
+The compiler is the exception to branch pins. The `llvm` target rebuilds files
+inside the base image's compiler, so its source has to be the commit that the
+base image's clang was built from, not a branch tip. `LLVM_REF`,
+`LLVM_BUILD_IMAGE` and the two SPIR-V refs in `docker-bake.hcl` are exact
+commits and an image digest, and the comments there say where each one comes
+from. If the base image's clang names another commit, the build stops. A move
+to another ROCm release changes them together with `ROCM_VERSION`.
+
 Nobody sets these values by hand, and nothing needs re-cutting when AMD pushes.
 The resolution runs by itself on every run. The `*_SHA` values are optional
 inputs to the build, not to people. A plain local `docker buildx bake` still
@@ -181,7 +209,7 @@ an image that cannot say what it holds.
 A pull request can be published for testing before it merges. Run the workflow
 on the PR's branch, with `pr-number` set to the PR's number. Each component that
 the run builds publishes under its normal tag plus `-pr<N>`, for example
-`:gfx803-rocm10.1-pr13`, and the other targets in the run consume that tag. A
+`:gfx803-rocm10.2-pr13`, and the other targets in the run consume that tag. A
 component that the run skips is consumed under its normal published tag. The
 final image publishes only `rocm<major.minor>-gfx803-pr<N>`. The PR build reads
 the main build cache and writes its own `cache-gfx803-rocm<major.minor>-pr<N>`.
@@ -212,20 +240,29 @@ docker buildx bake --print pins
 Set `TENSOR_TOPK_OPT_LEVEL=-O0` in the environment of any local bake that builds
 PyTorch, which includes `final`. ROCm 10.1's compiler does not finish the gfx803
 code of the one file `TensorTopK.hip` at -O1 or higher: it keeps taking memory
-until the host runs out. At -O0 the file compiles in under a minute. CI passes
--O0 as well.
+until the host runs out. At -O0 the file compiles in under a minute. Nobody has
+measured ROCm 10.2's compiler on this file, so CI passes -O0 as well.
 
 ```sh
 TENSOR_TOPK_OPT_LEVEL=-O0 docker buildx bake final
 ```
 
-Every component (ROCR-Runtime and CLR, rocBLAS, MIOpen, rocSOLVER, MIGraphX,
-PyTorch, torchvision, torchaudio, ONNX Runtime) is compiled from source. There is
-no prebuilt gfx803 wheel anywhere upstream. The mainline repo's newer
-architectures sometimes have one, and a published wheel replaces a recompile
-there. CI keeps the same rule here. It publishes each component as its own image,
-so a later component consumes it as a build context instead of rebuilding it. See
-"Component images, pins, and line provenance".
+Every component (ROCR-Runtime and CLR, rocBLAS, MIOpen, rocSOLVER, rocSPARSE,
+MIGraphX, PyTorch, torchvision, torchaudio, ONNX Runtime) is compiled from
+source. There is no prebuilt gfx803 wheel anywhere upstream. The mainline repo's
+newer architectures sometimes have one, and a published wheel replaces a
+recompile there. CI keeps the same rule here. It publishes each component as its
+own image, so a later component consumes it as a build context instead of
+rebuilding it. See "Component images, pins, and line provenance".
+
+The `llvm` target comes first and takes the longest: it builds LLVM, clang,
+lld, the device libraries and comgr, which takes hours. It builds in TheRock's
+own build image, because the rebuilt `libLLVM.so` has to keep the ABI that the
+base image's stock tools expect, and `patches/llvm/check-llvm.sh` compares the
+result with the stock files before anything uses it. `python-base` then installs
+the rebuilt files over the base image, so every other target compiles with
+them. A local bake of `final` builds `llvm` too. To reuse a published one, set
+`WITH_LLVM_IMAGE=true`.
 
 `docker-bake.hcl` is the single source of truth: image names, tags, cache refs,
 version pins, and which target gets its dependency from a prebuilt image. Each
@@ -241,7 +278,6 @@ fail or fall back silently:
 
 - The MIGraphX EP is present and does real GPU work.
 - rocBLAS GEMM and MIOpen convolution match a CPU reference.
-- The rocBLAS library carries no `_WGM8` kernels.
 - rocSOLVER embeds real device code for gfx803.
 - `torch.linalg` results match CPU.
 - A host copy of a fresh GPU result is not stale.
@@ -256,13 +292,14 @@ touch the code it targets, because the diff alone rarely shows the reason.
 
 Two apply styles exist on purpose. The `.sh` drivers under
 `patches/rocm-systems/` use `git apply`, because their target `rocm-systems` is
-cloned as a real git repository root. Everything else (`rocblas/`, `miopen/`,
-`rocsolver/`, `migraphx/`, `pytorch/`) uses `patch -p1`, because those targets are
-sparse-checked-out subdirectories of a monorepo. On this box's git version,
-`git apply --check` in such a tree reports success and changes nothing ("Skipped
-patch", exit 0) instead of failing loudly. Every driver checks its own result: it
-greps for a marker string after the apply and fails the build when the marker is
-absent. So a patch that quietly stopped applying cannot ship unpatched code.
+cloned as a real git repository root. Everything else (`llvm/`, `rocblas/`,
+`miopen/`, `rocsolver/`, `migraphx/`, `pytorch/`) uses `patch -p1`, because
+those targets are sparse-checked-out subdirectories of a monorepo. On this box's
+git version, `git apply --check` in such a tree reports success and changes
+nothing ("Skipped patch", exit 0) instead of failing loudly. Every driver checks
+its own result: it greps for a marker string after the apply and fails the build
+when the marker is absent. So a patch that quietly stopped applying cannot ship
+unpatched code.
 
 ## When a patch needs updating
 
@@ -277,8 +314,7 @@ expected. It is not a sign that the patch is wrong. Before you re-diff:
    the target function or struct before you assume a re-diff is needed.
 2. Make sure that the fix is still gfx803-specific. Some of these bugs are
    architecture-general faults that gfx803's kernel and solver selection merely
-   exposes, such as the WGM Tensile swizzle bug and the small-GEMM assembly
-   miscompute. Others are real hardware gaps. If a new investigation shows that
+   exposes, such as the small-GEMM assembly miscompute. Others are real hardware gaps. If a new investigation shows that
    the same code path misfires on other architectures, report it upstream, and
    patch here only in addition to that.
 3. Re-test on real hardware, and do not treat a clean apply as a fix. A patch
@@ -371,6 +407,34 @@ as a software bug.
 - [`rocm-migraphx-ort-builder`](../rocm-migraphx-ort-builder): the mainline
   (gfx900 and newer) build that this repo split from and follows version-wise.
 
+## Work taken from other projects
+
+Several fixes here come from spy1134's
+[rocm-gfx803](https://github.com/spy1134/rocm-gfx803), a separate gfx803 stack
+on ROCm 10.2 that is released under the MIT License. Each file that carries
+that work names its origin in its header, and `NOTICE` lists them:
+
+- The gfx8 compiler fixes and speed patches in `patches/llvm/`, the build that
+  puts them into the base image's code generator and comgr
+  (`docker/llvm.Dockerfile`, `scripts/build/llvm.sh`,
+  `scripts/build/install-llvm.sh`), and the checks that prove they are in
+  place.
+- The rocSPARSE build for gfx803.
+- The cache-maintenance slot of
+  `patches/rocm-systems/gfx803-tc-invalidate-acquire-mem.patch` in its current
+  form: the wait for earlier dispatches, the scalar-cache invalidate, the single
+  ring reservation, and the HIP graph routing.
+- `patches/rocm-systems/paged-host-mem-private.patch`,
+  `gfx8-no-image-support.patch` and `gfx8-sdma-blit.patch`.
+- `patches/miopen/bn-spatial-variant1-unaligned-hw.patch`,
+  `conv-direct-fwd-grouped-oob.patch` and `winograd-f2x3-hip-gfx803.patch`.
+- The SGEMM shim in `patches/rocblas/sgemm-shim/`, and
+  `tools/correctness-suite/wgm_sweep.cpp`.
+- The evidence that the Tensile kernels with WorkGroupMapping > 1 are right
+  with the kernel-writer fix, so the image no longer builds them with
+  WorkGroupMapping 1.
+- `PYTORCH_ROCM_ARCH` in the final image.
+
 ## License
 
 The [MIT License](LICENSE) applies to the files that I (Schaka) and other
@@ -394,6 +458,9 @@ copyright notices:
   patched result, stay under the license of the project being patched.
 - Code copied from an upstream project, and binaries built from upstream sources
   (`*.hsaco`, `libhsa-runtime64.so*`), stay under that project's license.
+- Work taken from spy1134's rocm-gfx803 (see "Work taken from other projects")
+  is under the MIT License with spy1134's copyright notice. `NOTICE` gives the
+  notice and lists the files.
 - The container images built from this repo contain many other projects, each
   under its own license.
 

@@ -46,6 +46,24 @@ This patch has two parts:
    WGM division is pure scalar); the bug is latent upstream because
    gfx803 has been unsupported since ROCm 6.0.
 
+   The writer fix is not limited to fp16. It applies to every gfx803
+   assembly kernel, and it is what makes the fp32 and fp64 kernels with
+   WorkGroupMapping > 1 correct: 74 of the 219 assembly solutions in
+   gfx803's logic (asm_full/r9nano) have WGM > 1. The image therefore
+   builds those solutions as the logic files list them. spy1134
+   (https://github.com/spy1134/rocm-gfx803) found the same clash
+   independently and fixed it by turning the optimization off only where
+   graWorkGroup emits the WGM block, a subset of the kernels this patch
+   covers. On an RX 590 with ROCm 10.2, every fp32 WGM > 1 solution that
+   rocBLAS can run, forced by index on 17 shapes and all four transposes
+   against a CPU reference in double, was wrong in 823 of 824
+   shape/solution pairs with the stock writer and in 0 with that fix. Built
+   with WGM 1 everywhere instead, the default fp64 NT and TT GEMMs at 2048
+   ran 2.0x and 2.6x slower and fp32 TT 18% slower. The WGM > 1 kernels are
+   NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image: run
+   tools/correctness-suite/wgm_sweep on the card, which forces every
+   solution by index and reports each wrong one.
+
 REAL-HARDWARE VERIFICATION (RX 470, ROCm 7.14 client)
 ---
 Kernel Cijk_Ailk_Bljk_H_MT32x64x8_SN_K1, client alpha=2 beta=0, after

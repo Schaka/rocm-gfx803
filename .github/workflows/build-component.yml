@@ -35,6 +35,10 @@ on:
         required: false
         type: boolean
         default: false
+      with-rocsparse-image:
+        required: false
+        type: boolean
+        default: false
       with-migraphx-image:
         required: false
         type: boolean
@@ -123,10 +127,14 @@ jobs:
           REGISTRY_CACHE: 'true'
           CACHE_TARGET: ${{ inputs.component }}
           NO_CACHE: ${{ inputs.no-cache }}
+          # Every target starts from python-base, which takes the llvm image, so
+          # every component but llvm itself pulls the published one.
+          WITH_LLVM_IMAGE: ${{ inputs.component != 'llvm' }}
           WITH_ROCR_CLR_IMAGE: ${{ inputs.with-rocr-clr-image }}
           WITH_ROCBLAS_IMAGE: ${{ inputs.with-rocblas-image }}
           WITH_MIOPEN_IMAGE: ${{ inputs.with-miopen-image }}
           WITH_ROCSOLVER_IMAGE: ${{ inputs.with-rocsolver-image }}
+          WITH_ROCSPARSE_IMAGE: ${{ inputs.with-rocsparse-image }}
           WITH_MIGRAPHX_IMAGE: ${{ inputs.with-migraphx-image }}
           WITH_PYTORCH_IMAGE: ${{ inputs.with-pytorch-image }}
           WITH_TORCHVISION_IMAGE: ${{ inputs.with-torchvision-image }}

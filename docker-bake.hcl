@@ -1,13 +1,16 @@
 # Build graph for the gfx803 ROCm 10.x pipeline. One target per component, one
 # Dockerfile per target under docker/.
 #
-#   python-base ─ rocr-clr ─┬─ rocblas ─┬─ rocsolver ─┐
-#                           │           ├─ sgemm-shim ┤
-#                           │           └─────────────┼─ migraphx ─┬─ pytorch ─┬─ torchvision ─┐
-#                           └─ miopen ────────────────┘            │           └─ torchaudio ──┤
-#                                                                  ├─ ort ──────────────────────┤
-#                                                                  └─ vllm ─────────────────────┴─ final
-#                                                        triton ───────────────────────────────────┘
+#   llvm ─ python-base ─┬─ rocr-clr ─┬─ rocblas ─┬─ rocsolver ─┐
+#                       │            │           ├─ sgemm-shim ┤
+#                       │            │           └─────────────┼─ migraphx ─┬─ pytorch ─┬─ torchvision ─┐
+#                       │            └─ miopen ────────────────┤            │           └─ torchaudio ──┤
+#                       └─ rocsparse ──────────────────────────┘            ├─ ort ──────────────────────┤
+#                                                                           └─ vllm ─────────────────────┴─ final
+#                                                                 triton ───────────────────────────────────┘
+#
+# python-base is the base image with llvm's rebuilt code generator installed,
+# and every target starts from it.
 #
 # This file is the single source of truth for image naming, tags, cache refs and
 # every version knob. The Dockerfiles declare bare ARGs and get their values from
@@ -40,6 +43,8 @@ variable "PACKAGES" {
     rocblas     = "rocm-rocblas-builder"
     miopen      = "rocm-miopen-builder"
     rocsolver   = "rocm-rocsolver-builder"
+    rocsparse   = "rocm-rocsparse-builder"
+    llvm        = "rocm-llvm-builder"
     migraphx    = "rocm-migraphx-builder"
     pytorch     = "rocm-migraphx-torch-builder"
     torchvision = "rocm-torchvision-builder"
@@ -110,12 +115,13 @@ variable "NO_CACHE" { default = "false" }
 # and says so on stderr.
 # ---------------------------------------------------------------------------
 
-# The one value a move to another ROCm release changes. The base image, the
-# three ROCm release branches, RELEASE_TAG and the versioned /opt/rocm/core-*
-# directory all derive from it, so they cannot drift apart.
-variable "ROCM_VERSION" { default = "10.1.0" }
+# The one value a move to another ROCm release changes, apart from MIGRAPHX_REF
+# below. The base image, the rocm-systems and rocm-libraries release branches,
+# RELEASE_TAG and the versioned /opt/rocm/core-* directory all derive from it,
+# so they cannot drift apart.
+variable "ROCM_VERSION" { default = "10.2.0" }
 
-# "10.1" out of "10.1.0": AMD names release branches and /opt/rocm/core-* after
+# "10.2" out of "10.2.0": AMD names release branches and /opt/rocm/core-* after
 # major.minor only.
 function "rocm_release" {
   params = []
@@ -132,18 +138,21 @@ variable "ROCM_LIBRARIES_REF" { default = "release/therock-${rocm_release()}" }
 variable "ROCM_SYSTEMS_SHA"   { default = "" }
 variable "ROCM_LIBRARIES_SHA" { default = "" }
 
-# MIGraphX is still a standalone repo and still cuts its own
-# release/rocm-rel-<major.minor> branch.
-variable "MIGRAPHX_REF" { default = "release/rocm-rel-${rocm_release()}" }
+# An exact commit, not a branch: AMD built ROCm 10.2's MIGraphX 2.19.0 from
+# develop and cut no release/rocm-rel-10.2 branch and no rocm-10.2 tag. This is
+# "Bump ROCm version to 2.19.0 for ROCm 10.2 (#5508)", the commit that the
+# version.h of AMD's amdrocm10-migraphx 2.19.0 package names. When AMD cuts the
+# branch, go back to "release/rocm-rel-${rocm_release()}".
+variable "MIGRAPHX_REF" { default = "92f34981c5fdf2bb6ced168404193b216aab8afe" }
 variable "MIGRAPHX_SHA" { default = "" }
 
-# release/2.14 is the newest release branch ROCm/pytorch has and matches what
-# the mainline repo pins. The two companion refs come from that repo's own
-# from-source fallback logic for torch 2.14, which is the path gfx803 always
-# takes.
-variable "PYTORCH_REF"     { default = "release/2.14" }
-variable "TORCHVISION_REF" { default = "release/0.28" }
-variable "TORCHAUDIO_REF"  { default = "release/2.11.0.2" }
+# release/2.15 is the newest release branch ROCm/pytorch has, and its CI
+# preview job builds against ROCm 10.2. torchvision 0.29 is the release that
+# builds against torch 2.15. ROCm/audio's release/2.11.1 is upstream
+# torchaudio's release for the torch 2.15 train, plus ROCm build support.
+variable "PYTORCH_REF"     { default = "release/2.15" }
+variable "TORCHVISION_REF" { default = "release/0.29" }
+variable "TORCHAUDIO_REF"  { default = "release/2.11.1" }
 variable "PYTORCH_SHA"     { default = "" }
 variable "TORCHVISION_SHA" { default = "" }
 variable "TORCHAUDIO_SHA"  { default = "" }
@@ -159,10 +168,34 @@ variable "ORT_SHA" { default = "" }
 # commit per release for the same reason rocBLAS and MIOpen were pinned to a
 # commit before the rocm-libraries monorepo restructure -- inductor's compiled
 # extension API has to match exactly, not "close enough". This value is
-# ROCm/pytorch release/2.14's own triton pin
+# ROCm/pytorch release/2.15's own triton pin
 # (.ci/docker/ci_commit_pins/triton.txt); bump it only together with
 # PYTORCH_REF, to whatever that file names for the new ref.
-variable "TRITON_REF" { default = "675c59878aa2280b31f722aaf42b825fcee21de8" }
+variable "TRITON_REF" { default = "0a6e13e6e31f18fa75a17ac72dee0dd1bcb507b8" }
+
+# The llvm-project commit that the base image's clang was built from, and never
+# a branch: the llvm target rebuilds files inside the base image's compiler, so
+# the source has to be the one the stock tools that load them came from.
+# docker/llvm.Dockerfile stops the build when the base image's clang reports
+# another commit. A move to another ROCm release changes this together with
+# ROCM_VERSION, to the commit that the new base image's `clang --version` names.
+variable "LLVM_REF" { default = "bdc35841c97ff51400273b91d7bc05c96e19c2d9" }
+
+# TheRock's build image, by the digest that TheRock's own workflows pin at the
+# TheRock commit the base image names (share/therock/therock_manifest.json,
+# "the_rock_commit"). libLLVM.so has to be built with the toolchain that built
+# the stock tools which load it. scripts/build/llvm.sh says why.
+variable "LLVM_BUILD_IMAGE" {
+  default = "ghcr.io/rocm/therock_build_manylinux_x86_64@sha256:cf4f6d9909056906e4a1c0bc4c245658a0af4c6a6174082a86adfa2d518b7aeb"
+}
+
+# The SPIR-V translator that the stock libamd_comgr links: the commit of
+# TheRock's compiler/spirv-llvm-translator submodule at that TheRock commit, and
+# the SPIRV-Headers commit that the translator's spirv-headers-tag.conf names.
+# Exact commits, because the rebuilt comgr has to match the stock one, and
+# neither repo has a branch that follows a ROCm release.
+variable "SPIRV_TRANSLATOR_REF" { default = "24a9abfe0af17e3d2a0b37abfc3d21bf56a3ac2d" }
+variable "SPIRV_HEADERS_REF"    { default = "575b6512579ebde466ed3dfc04e413439d14d95d" }
 
 # "auto" sizes the compile job count from MemAvailable. See
 # scripts/lib/build-jobs.sh.
@@ -188,10 +221,12 @@ variable "GFX803_PINS"       { default = "unrecorded" }
 # build leaves them all false and builds the whole graph in one shot.
 # ---------------------------------------------------------------------------
 
+variable "WITH_LLVM_IMAGE"        { default = "false" }
 variable "WITH_ROCR_CLR_IMAGE"    { default = "false" }
 variable "WITH_ROCBLAS_IMAGE"     { default = "false" }
 variable "WITH_MIOPEN_IMAGE"      { default = "false" }
 variable "WITH_ROCSOLVER_IMAGE"   { default = "false" }
+variable "WITH_ROCSPARSE_IMAGE"   { default = "false" }
 variable "WITH_MIGRAPHX_IMAGE"    { default = "false" }
 variable "WITH_PYTORCH_IMAGE"     { default = "false" }
 variable "WITH_TORCHVISION_IMAGE" { default = "false" }
@@ -312,15 +347,19 @@ group "default" {
 target "pins" {
   dockerfile-inline = "FROM scratch"
   args = {
-    BASE_IMAGE         = BASE_IMAGE
-    ROCM_SYSTEMS_REF   = ROCM_SYSTEMS_REF
-    ROCM_LIBRARIES_REF = ROCM_LIBRARIES_REF
-    MIGRAPHX_REF       = MIGRAPHX_REF
-    PYTORCH_REF        = PYTORCH_REF
-    TORCHVISION_REF    = TORCHVISION_REF
-    TORCHAUDIO_REF     = TORCHAUDIO_REF
-    ORT_REF            = ORT_REF
-    TRITON_REF         = TRITON_REF
+    BASE_IMAGE           = BASE_IMAGE
+    ROCM_SYSTEMS_REF     = ROCM_SYSTEMS_REF
+    ROCM_LIBRARIES_REF   = ROCM_LIBRARIES_REF
+    MIGRAPHX_REF         = MIGRAPHX_REF
+    PYTORCH_REF          = PYTORCH_REF
+    TORCHVISION_REF      = TORCHVISION_REF
+    TORCHAUDIO_REF       = TORCHAUDIO_REF
+    ORT_REF              = ORT_REF
+    TRITON_REF           = TRITON_REF
+    LLVM_REF             = LLVM_REF
+    LLVM_BUILD_IMAGE     = LLVM_BUILD_IMAGE
+    SPIRV_TRANSLATOR_REF = SPIRV_TRANSLATOR_REF
+    SPIRV_HEADERS_REF    = SPIRV_HEADERS_REF
   }
 }
 
@@ -344,11 +383,34 @@ target "_stamped" {
   }
 }
 
-# No registry cache: two cheap layers on top of BASE_IMAGE, and its own cache ref
-# would mean a package tag whose contents depend on which BASE_IMAGE was passed.
+# The image it publishes holds only the rebuilt files, never a /opt/rocm tree,
+# so it inherits _common and stamps no line marker. python-base refuses files
+# that were not built for its base image.
+target "llvm" {
+  inherits   = ["_common"]
+  dockerfile = "docker/llvm.Dockerfile"
+  args = {
+    BASE_IMAGE           = BASE_IMAGE
+    LLVM_BUILD_IMAGE     = LLVM_BUILD_IMAGE
+    ROCM_CORE            = rocm_core()
+    LLVM_REF             = LLVM_REF
+    SPIRV_TRANSLATOR_REF = SPIRV_TRANSLATOR_REF
+    SPIRV_HEADERS_REF    = SPIRV_HEADERS_REF
+    BUILD_PARALLEL_LEVEL = BUILD_PARALLEL_LEVEL
+  }
+  labels     = labels("llvm")
+  tags       = [image("llvm")]
+  cache-from = cache_from("llvm")
+  cache-to   = cache_to("llvm")
+}
+
+# No registry cache: cheap layers on top of BASE_IMAGE and the llvm image, and
+# its own cache ref would mean a package tag whose contents depend on which
+# BASE_IMAGE was passed.
 target "python-base" {
   inherits   = ["_common"]
   dockerfile = "docker/python-base.Dockerfile"
+  contexts   = { llvm = ctx("llvm", WITH_LLVM_IMAGE) }
   args = {
     BASE_IMAGE = BASE_IMAGE
   }
@@ -426,6 +488,25 @@ target "rocsolver" {
   cache-to   = cache_to("rocsolver")
 }
 
+# The image it publishes holds only the library and the line marker. See
+# docker/rocsparse.Dockerfile.
+target "rocsparse" {
+  inherits   = ["_stamped"]
+  dockerfile = "docker/rocsparse.Dockerfile"
+  contexts   = { python-base = "target:python-base" }
+  args = {
+    ROCM_CORE            = rocm_core()
+    ROCM_LIBRARIES_REF   = ROCM_LIBRARIES_REF
+    ROCM_LIBRARIES_SHA   = ROCM_LIBRARIES_SHA
+    ROCM_ARCH            = ROCM_ARCH
+    BUILD_PARALLEL_LEVEL = BUILD_PARALLEL_LEVEL
+  }
+  labels     = labels("rocsparse")
+  tags       = [image("rocsparse")]
+  cache-from = cache_from("rocsparse")
+  cache-to   = cache_to("rocsparse")
+}
+
 # Never published and never cached: one hipcc call that final always runs against
 # the tree it was built from.
 target "sgemm-shim" {
@@ -445,6 +526,7 @@ target "migraphx" {
     rocblas     = ctx("rocblas", WITH_ROCBLAS_IMAGE)
     miopen      = ctx("miopen", WITH_MIOPEN_IMAGE)
     rocsolver   = ctx("rocsolver", WITH_ROCSOLVER_IMAGE)
+    rocsparse   = ctx("rocsparse", WITH_ROCSPARSE_IMAGE)
   }
   args = {
     ROCM_ARCH            = ROCM_ARCH
@@ -609,8 +691,8 @@ target "triton-wheels" {
 # Independent of the rocBLAS/MIOpen/rocSOLVER/MIGraphX chain, the same way
 # triton is: vllm/CMakeLists.txt links only libamdhip64 at build time (see the
 # comment on that COPY in docker/vllm.Dockerfile), so this target needs
-# python-base's own stock ROCm for hipcc and the HIP headers, not migraphx's
-# patched tree. It does need pytorch's wheel, because vllm/setup.py imports
+# python-base's ROCm for hipcc and the HIP headers, not migraphx's patched
+# tree. It does need pytorch's wheel, because vllm/setup.py imports
 # torch and compiles its extension against it.
 target "vllm" {
   inherits   = ["_common"]
@@ -651,6 +733,7 @@ target "final" {
     rocr-clr    = ctx("rocr-clr", WITH_ROCR_CLR_IMAGE)
     miopen      = ctx("miopen", WITH_MIOPEN_IMAGE)
     rocsolver   = ctx("rocsolver", WITH_ROCSOLVER_IMAGE)
+    rocsparse   = ctx("rocsparse", WITH_ROCSPARSE_IMAGE)
     sgemm-shim  = "target:sgemm-shim"
     migraphx    = ctx("migraphx", WITH_MIGRAPHX_IMAGE)
     # These six take the trimmed "-wheels" companion, not the full build image:
@@ -666,6 +749,7 @@ target "final" {
     vllm        = wheels_ctx("vllm", WITH_VLLM_IMAGE)
   }
   args = {
+    ROCM_ARCH = ROCM_ARCH
     ROCM_CORE = rocm_core()
   }
   labels = labels("final")

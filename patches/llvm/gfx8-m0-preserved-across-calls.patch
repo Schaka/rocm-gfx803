@@ -1,0 +1,189 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): a callable function
+that writes M0 gives the caller's M0 back on GFX6-GFX8
+
+Verified on real hardware by spy1134 in
+https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
+RX 590 (gfx803), 2026-12-01, in that repository's ROCm 10.2 image (phase R1,
+its docs/migration/results/r1.md): tools/gate/compiler/m0call.hip, built with the
+image's hipcc, 0 of 64 lanes wrong. Built with the stock 10.2 compiler all 64
+lanes are wrong: the LDS load after the call returns 0. With the four patches
+before it (callee-implicit-kernarg, gfx8-flat-lds-m0, gfx8-dynamic-lds-align,
+gfx8-carry-add-sub-clamp) alone the kernel and the callee are instruction for instruction the stock ones.
+The other gfx8 reproducers of tools/gate/compiler and the PyTorch, rocBLAS,
+rocSOLVER and MIOpen checks give the results they gave without this patch.
+
+Generic (gfx6-gfx8; gfx803 is where it was found). The stock ROCm 10.2
+compiler and the ROCm 6.4.4 one emit the same code; llvm-project main was
+not checked.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
+for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
+patch) needs no card and runs in every build of the llvm and python-base
+targets.
+
+WHY
+---
+On gfx6-gfx8 every DS instruction (LDS load, store or atomic) is
+range-checked against M0: an access at or above the address in M0 is
+dropped, a store is lost and a load returns 0, with no fault. The compiler
+sets M0 = -1 before LDS accesses. The AMDGPU calling convention makes M0
+preserved across calls on these targets (AMDGPUUsage, "The following
+registers are preserved and have the same value as on entry: ... GFX6-GFX8:
+M0"), and SIFixSGPRCopies relies on it: hoistAndMergeSGPRInits does not count
+a call as a write of M0, so one `s_mov_b32 m0, -1` serves the LDS accesses on
+both sides of a call.
+
+Nothing implements the callee's half of that rule. A function that is not
+inlined and writes M0 returns with its own value in M0, and the caller's LDS
+accesses after the call run against it. The writes of M0 that reach a
+callable function in compute code:
+- dynamic indexing of a vector held in registers (s_movrels, s_movreld,
+  v_movrels, v_movreld with the index in M0);
+- llvm.amdgcn.s.sendmsg, s.sendmsghalt and s.ttracedata (the message
+  payload in M0; the host-call signal of device printf and assert uses
+  s_sendmsg);
+- the function's own LDS accesses (M0 = -1) and GDS accesses (M0 = GDS
+  size);
+- ds_append, ds_consume, ds_gws_*, ds_ordered_count and buffer loads into
+  LDS (an address or an operand in M0);
+- v_writelane_b32 with an SGPR value and an SGPR lane select (the lane goes
+  through M0);
+- inline assembly that declares an M0 clobber or writes an "{m0}" operand.
+Interpolation and LDS-direct reads, exports and the GS messages also write
+M0 but belong to graphics shaders.
+
+To reproduce, with `typedef float f8 __attribute__((ext_vector_type(8)))`:
+
+  __constant__ int sel;                       // 0
+  __attribute__((noinline)) __device__ float pick(f8 v) { return v[sel]; }
+  __global__ void k(float *out, const float *in) {
+      __shared__ float s[64];
+      int t = threadIdx.x;
+      float a = in[t];
+      s[t] = a;  __syncthreads();
+      float b = a + s[(t + 1) & 63];
+      f8 v = {b, b + 1, b + 2, b + 3, b + 4, b + 5, b + 6, b + 7};
+      float p = pick(v);  __syncthreads();
+      s[t] = 2.0f * a;  __syncthreads();
+      out[t] = s[63 - t] + p;
+  }
+
+Built for gfx803 at -O2, pick() is `s_mov_b32 m0, s4; v_movrels_b32_e32 v0,
+v0; s_setpc_b64 s[30:31]`, and the kernel has a single `s_mov_b32 m0, -1`
+ahead of its first ds_write_b32; the ds_write_b32 and ds_read_b32 after the
+call run with M0 = sel = 0: the store after the call is lost and the final
+load returns 0 instead of 2 * in[63 - t].
+
+WHAT
+----
+After the M0 merge, SIFixSGPRCopies gives each function that writes M0 a
+copy of the incoming M0: `%saved = COPY $m0` at the top of the entry block
+and `$m0 = COPY %saved` before every return and tail call, which also take M0
+as an implicit use. This applies where ldsRequiresM0Init() holds (generation
+before GFX9: exactly the targets on which the convention preserves M0), to
+functions that can be called (not kernels or other entry functions, not
+chain functions, which never return). The register allocator places
+%saved: a leaf function spends one SGPR and two s_mov_b32; a function that
+also calls others keeps it in a callee-saved SGPR, which may add one
+v_writelane_b32 and one v_readlane_b32 in its prologue and epilogue; at -O0
+it is spilled to a VGPR lane. Functions that do not write M0, entry
+functions and GFX9 and later get the same code as before. Under
+interprocedural register allocation the SGPR that holds %saved becomes part
+of the function's clobber set, so a caller that kept a value in that SGPR
+across the call now saves it.
+
+Nothing on gfx6-gfx8 writes M0 after this pass: the post-RA writers
+(block spills of VGPRs, the simulated trap) exist only on GFX11 and later.
+GlobalISel (AMDGPUInstructionSelector) is not changed: SIFixSGPRCopies does
+not run on functions selected by it, and HIP selects with SelectionDAG. Code
+linked from objects built by a compiler without this patch, and inline
+assembly that writes M0 without declaring it, are not covered.
+
+LLVM's own tests: the CHECK lines of the AMDGPU code generation tests are not
+updated here. 33 tests in llvm/test/CodeGen/AMDGPU that pass with those four
+fail with this patch, and none passes that failed before; every RUN line whose
+output changes targets gfx6, gfx7 or gfx8. The changes are the copies above
+(2,043 callable functions in their outputs save M0, and all 2,086 of their
+returns restore it) and what follows from them: registers renumbered around
+the save register; the callee-saved SGPR and its v_writelane/v_readlane in
+functions that also call; a spill to a VGPR lane at -O0; one more clobbered
+SGPR under IPRA in the callers of such functions; block layout where several
+returns each take the restore; and one s_waitcnt split in two around the
+restore after a GDS or ds_ordered_count access. Because gfx8-flat-lds-m0.patch sets M0 =
+-1 before generic accesses on gfx6-gfx8, every non-inlined function with a
+generic load, store or atomic now also saves and restores M0 (two SALU
+instructions).
+
+diff --git a/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp b/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp
+--- a/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp
++++ b/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp
+@@ -68,6 +68,7 @@
+ #include "AMDGPU.h"
+ #include "AMDGPULaneMaskUtils.h"
+ #include "GCNSubtarget.h"
++#include "SIMachineFunctionInfo.h"
+ #include "llvm/CodeGen/MachineDominators.h"
+ #include "llvm/InitializePasses.h"
+ #include "llvm/Target/TargetMachine.h"
+@@ -624,6 +625,51 @@
+   return Changed;
+ }
+ 
++// On GFX6-GFX8, where DS instructions take their LDS bound from M0, the
++// calling convention makes M0 preserved across calls, and the merge above
++// relies on it: one M0 initialisation serves LDS accesses on both sides of a
++// call. A callable function that writes M0 itself (s_sendmsg, indirect
++// register indexing, its own LDS accesses) must therefore hand the caller's
++// value back. Functions that never write M0 are left alone.
++static bool restoreCallerM0(MachineFunction &MF, MachineRegisterInfo &MRI,
++                            const TargetRegisterInfo *TRI,
++                            const TargetInstrInfo *TII) {
++  const SIMachineFunctionInfo *MFI = MF.getInfo<SIMachineFunctionInfo>();
++  if (MFI->isEntryFunction() || MFI->isChainFunction())
++    return false;
++
++  bool WritesM0 = false;
++  for (MCRegAliasIterator AI(AMDGPU::M0, TRI, /*IncludeSelf=*/true);
++       AI.isValid() && !WritesM0; ++AI)
++    WritesM0 = !MRI.def_empty(*AI);
++  if (!WritesM0)
++    return false;
++
++  MF.getProperties().resetNoVRegs();
++  MachineBasicBlock &Entry = MF.front();
++  Register Saved =
++      MRI.createVirtualRegister(&AMDGPU::SReg_32_XM0_XEXECRegClass);
++  BuildMI(Entry, Entry.begin(), DebugLoc(), TII->get(AMDGPU::COPY), Saved)
++      .addReg(AMDGPU::M0);
++
++  for (MachineBasicBlock &MBB : MF) {
++    auto Ret = llvm::find_if(MBB.terminators(), [](const MachineInstr &MI) {
++      return MI.isReturn();
++    });
++    if (Ret == MBB.terminators().end())
++      continue;
++    MachineBasicBlock::iterator InsertPt = MBB.getFirstTerminator();
++    BuildMI(MBB, InsertPt, InsertPt->getDebugLoc(), TII->get(AMDGPU::COPY),
++            AMDGPU::M0)
++        .addReg(Saved);
++    // The return hands M0 to the caller; the use keeps the restore live and
++    // ahead of it.
++    Ret->addOperand(
++        MachineOperand::CreateReg(AMDGPU::M0, /*isDef=*/false, /*isImp=*/true));
++  }
++  return true;
++}
++
+ bool SIFixSGPRCopies::run(MachineFunction &MF) {
+   // Only need to run this in SelectionDAG path.
+   if (MF.getProperties().hasSelected())
+@@ -831,6 +877,9 @@
+   if (MF.getTarget().getOptLevel() > CodeGenOptLevel::None && EnableM0Merge)
+     hoistAndMergeSGPRInits(AMDGPU::M0, *MRI, TRI, *MDT, TII);
+ 
++  if (ST.ldsRequiresM0Init())
++    restoreCallerM0(MF, *MRI, TRI, TII);
++
+   SiblingPenalty.clear();
+   V2SCopies.clear();
+   SCCCopies.clear();

@@ -1,0 +1,303 @@
+ROCR-Runtime: GFX7/GFX8 GPUs report no image support, and the image extension
+keeps serving the other GPUs when one GPU's image manager cannot be built.
+
+In this repository, opencl-gfx8-hardcoded-rejection.patch already lets CLR
+open the card when the image queries fail. This patch stops the queries from
+failing at their source: the agent no longer claims images it cannot serve,
+the image runtime no longer throws on every image call, and a gfx9 or newer
+GPU in the same machine keeps its images, which it loses without the patch.
+
+The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT).
+
+Verified on real hardware by spy1134 in that repository, against the same
+rocm-systems commit: RX 590 (gfx803), 2026-11-30, its ROCm 10.2 image (phase
+A1, its docs/migration/results/a1.md, with its doorbell and ring patches,
+host kernel 6.18.57 LTS), tools/gate/bringup/gate.sh, two rounds, each step in
+a fresh container, kernel log free of amdgpu and KFD messages after every
+step: HIP opens the card (hipGetDeviceProperties: gfx803, 36 CUs,
+maxTexture1D, maxTexture2D, maxTexture3D all 0); hipMallocArray and
+hipCreateTextureObject return 801 (hipErrorNotSupported) and a kernel runs
+right afterwards (its tools/gate/bringup/notex.hip). Without this patch that
+image reported no HIP device. Not run: a system with a gfx9 or newer GPU next
+to the gfx8 one, and gfx94x/gfx950/gfx125x.
+
+WHY
+---
+With the doorbell and ring patches the card is a working HSA agent, but HIP
+reports no device:
+
+    :1: populateOCLDeviceConstants failed for HSA device gfx803 (PCI ID 67df)
+    :1: Error creating new instance of Device.
+    hipGetDeviceCount: no ROCm-capable device is detected
+
+GpuAgent::GetInfo(HSA_AGENT_INFO_EXTENSIONS) sets HSA_EXTENSION_IMAGES for
+every GPU agent whenever the image library is built in. CLR takes that bit as
+"images supported" (rocdevice.cpp, populateOCLDeviceConstants) and then reads
+the image limits (HSA_EXT_AGENT_INFO_IMAGE_*_MAX_ELEMENTS); one failed query
+and it rejects the device. On gfx803 every one of those queries fails with
+HSA_STATUS_ERROR_OUT_OF_RESOURCES, because the image extension cannot start:
+
+  * ImageRuntime::CreateSingleton creates one image manager per GPU agent.
+    For an ASIC major version below 9 that is ImageManagerKv, whose
+    Initialize calls addrlib's AddrCreate with
+    CIASICIDGFXENGINE_SOUTHERNISLAND.
+  * This addrlib has no implementation for that engine. Lib::Create
+    (image/addrlib/src/core/addrlib.cpp) knows only
+    CIASICIDGFXENGINE_ARCTICISLAND (gfx9 to gfx12) and returns
+    ADDR_OUTOFMEMORY for anything else. The SI/CI/VI code that ROCm 6.4.4
+    had (image/addrlib/src/r800/{si,ci,egb}addrlib.*) is gone; only
+    chip/r800/si_gb_reg.h is left.
+  * CreateImageManager then fails the agent iteration, and CreateSingleton
+    throws. The singleton is never stored, so every later image call tries
+    again and throws again, for every agent in the system: a gfx9 or newer
+    card in the same machine also loses its images while a gfx8 card is
+    present.
+
+The rest of the image code assumes every GPU agent has a manager:
+GetImageInfoMaxDimension, GetImageCapability, CreateImageHandleWithLayout,
+CreateSamplerHandle and hsa_ext_image.cpp's enforceDefaultPitch dereference
+ImageRuntime::image_manager(agent) without a check (enforceDefaultPitch has
+only an assert, compiled out in a release build). Once the singleton can
+exist without a manager for some agent, those calls would dereference null.
+
+ROCR already has the per-ISA predicate for this, Isa::HasImageSupport(): it
+is false for gfx94x, gfx950 and gfx125x, and GpuAgent::GetInfo then reports
+zero image limits and handle counts and image support 0. It did not cover
+GFX7/8, and the extension bit ignored it.
+
+WHAT
+----
+  * isa.cpp, Isa::HasImageSupport: false for ISA major versions 7 and 8,
+    with the addrlib reason in the comment. This is a family test, not a
+    probe: core code cannot build an addrlib instance. If a later addrlib
+    gains SI/CI/VI support again (Lib::Create handling
+    CIASICIDGFXENGINE_SOUTHERNISLAND), this test must go.
+  * amd_gpu_agent.cpp, GpuAgent::GetInfo(HSA_AGENT_INFO_EXTENSIONS): the
+    images bit is set only when HasImageSupport() is true, so the bit and
+    the limits an agent reports agree. This also clears the bit on gfx94x,
+    gfx950 and gfx125x, which already reported zero image limits and image
+    support 0. CLR ends at imageSupport_ = 0 on them either way: before, it
+    took the value from comgr's ISA metadata ("ImageSupport", from
+    FeatureImageInsts, which their LLVM feature sets lack); now it skips the
+    image block. Those GPUs were not run here.
+  * image_runtime.cpp, CreateImageManager: a GPU whose image manager fails
+    to initialise is left without one, the failure is logged
+    (HSA_AMD_LOG_FLAG_INFO, "Image support unavailable for GPU agent ...",
+    also the marker the build checks for in the compiled library), and the
+    other agents keep theirs. The assert that at least one manager exists
+    is removed: a system with only gfx8 GPUs has none.
+  * image_runtime.cpp: GetImageInfoMaxDimension, GetImageCapability,
+    CreateImageHandleWithLayout and CreateSamplerHandle return
+    HSA_STATUS_ERROR_INVALID_AGENT for an agent without a manager.
+    GetImageCapability is the first step of GetImageSizeAndAlignment,
+    CreateImageHandle and GetMipmapArraySizeAndAlignment, so those return
+    the same error. CreateMipmapArrayHandle(WithLayout) and
+    GetMipmapArrayLevelHandle already checked.
+  * hsa_ext_image.cpp, enforceDefaultPitch returns a status, and its three
+    callers return it.
+  Calls that take an image or sampler handle (copy, import, export, clear,
+  destroy) look up the manager of the handle's agent; such a handle can only
+  come from a successful create, which now requires a manager.
+  BlitKernel::Initialize, which CreateSingleton runs first, is an empty
+  function that returns success.
+
+What changes for gfx803: HIP opens the card; it has no image or texture
+objects (hipMallocArray, hipCreateTextureObject return an error), as on
+other GPUs without image support. ROCm 6.4.4 had them on gfx803. Restoring
+them means porting the SI/CI/VI addrlib back; that is a separate decision.
+
+To check: rocminfo and HIP programs see the card; a HIP program calling
+hipMallocArray and hipCreateTextureObject gets an error status and can still
+run a kernel afterwards (tools/gate/bringup/notex.hip).
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
+
+Applies to: rocm-systems release/therock-10.2 (commit
+43fa692e568e65a1fb84f2d1c74415b042839f10), after the chain of
+scripts/build/rocr-clr.sh up to aql-ring-queue-full-workaround. Apply with
+gfx8-no-image-support.sh.
+
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
+index 23c0e0e..5ac77e3 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
+@@ -2454,7 +2454,10 @@ hsa_status_t GpuAgent::GetInfo(hsa_agent_info_t attribute, void* value) const {
+         setFlag(HSA_EXTENSION_FINALIZER);
+       }
+ 
+-      if (core::hsa_internal_api_table().image_api.hsa_ext_image_create_fn != NULL) {
++      // Clients size and enable images from this bit alone (CLR rejects the device when the
++      // image limits then cannot be read), so it is set only for ISAs the image runtime serves.
++      if (core::hsa_internal_api_table().image_api.hsa_ext_image_create_fn != NULL &&
++          supported_isas()[0]->HasImageSupport()) {
+         setFlag(HSA_EXTENSION_IMAGES);
+       }
+ 
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/isa.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/isa.cpp
+index aa9b938..1db15ee 100755
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/isa.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/isa.cpp
+@@ -240,6 +240,11 @@ bool Isa::HasImageSupport() const {
+       (GetMajorVersion() == 12 && GetMinorVersion() == 5))
+     return false;
+ 
++  // GFX7 and GFX8 images are laid out by addrlib's SI/CI family code (ImageManagerKv asks for
++  // CIASICIDGFXENGINE_SOUTHERNISLAND), which this addrlib does not contain: Lib::Create knows only
++  // CIASICIDGFXENGINE_ARCTICISLAND, so no image manager can exist for these ISAs.
++  if (GetMajorVersion() == 7 || GetMajorVersion() == 8) return false;
++
+   return true;
+ }
+ 
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/image/hsa_ext_image.cpp b/projects/rocr-runtime/runtime/hsa-runtime/image/hsa_ext_image.cpp
+index cac1e4c..9182e2d 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/image/hsa_ext_image.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/image/hsa_ext_image.cpp
+@@ -65,13 +65,14 @@ namespace image {
+ //---------------------------------------------------------------------------//
+ //  Utilty routines
+ //---------------------------------------------------------------------------//
+-static void enforceDefaultPitch(hsa_agent_t agent,
+-                                const hsa_ext_image_descriptor_t* image_descriptor,
+-                                size_t& image_data_row_pitch, size_t& image_data_slice_pitch) {
++static hsa_status_t enforceDefaultPitch(hsa_agent_t agent,
++                                        const hsa_ext_image_descriptor_t* image_descriptor,
++                                        size_t& image_data_row_pitch,
++                                        size_t& image_data_slice_pitch) {
+   // Set default pitch
+   if (image_data_row_pitch == 0) {
+     auto manager = ImageRuntime::instance()->image_manager(agent);
+-    assert((manager != nullptr) && "Image manager should already exit.");
++    if (manager == nullptr) return HSA_STATUS_ERROR_INVALID_AGENT;
+     image_data_row_pitch = image_descriptor->width *
+       manager->GetImageProperty(agent, image_descriptor->format, image_descriptor->geometry)
+       .element_size;
+@@ -96,6 +97,7 @@ static void enforceDefaultPitch(hsa_agent_t agent,
+         //assert(false && "Depth set on single layer image geometry.");
+       }
+   }
++  return HSA_STATUS_SUCCESS;
+ }
+ 
+ //---------------------------------------------------------------------------//
+@@ -339,7 +341,9 @@ hsa_status_t hsa_ext_image_data_get_info_with_layout(
+     return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+   }
+ 
+-  enforceDefaultPitch(agent, image_descriptor, image_data_row_pitch, image_data_slice_pitch);
++  hsa_status_t pitch_status =
++      enforceDefaultPitch(agent, image_descriptor, image_data_row_pitch, image_data_slice_pitch);
++  if (pitch_status != HSA_STATUS_SUCCESS) return pitch_status;
+ 
+   return ImageRuntime::instance()->GetImageSizeAndAlignment(
+       agent, *image_descriptor, image_data_layout, image_data_row_pitch, image_data_slice_pitch,
+@@ -361,7 +365,9 @@ hsa_status_t hsa_ext_image_create_with_layout(
+     return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+   }
+ 
+-  enforceDefaultPitch(agent, image_descriptor, image_data_row_pitch, image_data_slice_pitch);
++  hsa_status_t pitch_status =
++      enforceDefaultPitch(agent, image_descriptor, image_data_row_pitch, image_data_slice_pitch);
++  if (pitch_status != HSA_STATUS_SUCCESS) return pitch_status;
+ 
+   return ImageRuntime::instance()->CreateImageHandle(
+       agent, *image_descriptor, image_data, access_permission, image_data_layout,
+@@ -403,7 +409,9 @@ hsa_status_t hsa_ext_image_data_get_info_with_layout_v2(
+   desc_v1.array_size = image_descriptor->array_size;
+   desc_v1.format = image_descriptor->format;
+ 
+-  enforceDefaultPitch(agent, &desc_v1, image_data_row_pitch, image_data_slice_pitch);
++  hsa_status_t pitch_status =
++      enforceDefaultPitch(agent, &desc_v1, image_data_row_pitch, image_data_slice_pitch);
++  if (pitch_status != HSA_STATUS_SUCCESS) return pitch_status;
+ 
+   return ImageRuntime::instance()->GetImageSizeAndAlignment(
+       agent, desc_v1, image_data_layout, image_data_row_pitch, image_data_slice_pitch,
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/image/image_runtime.cpp b/projects/rocr-runtime/runtime/hsa-runtime/image/image_runtime.cpp
+index 9846a38..096b4d0 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/image/image_runtime.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/image/image_runtime.cpp
+@@ -218,9 +218,16 @@ hsa_status_t ImageRuntime::CreateImageManager(hsa_agent_t agent, void* data) {
+     }
+     hsa_error_code = image_manager->Initialize(agent);
+ 
++    // A GPU whose image manager cannot be built has no image support; the other agents keep
++    // theirs. Failing the iteration here would leave every agent in the system without images,
++    // and every image entry point would throw.
+     if (hsa_error_code != HSA_STATUS_SUCCESS) {
+       delete image_manager;
+-      return hsa_error_code;
++      LogPrint(HSA_AMD_LOG_FLAG_INFO,
++               "Image support unavailable for GPU agent 0x%" PRIx64 " (chip id 0x%x): image manager "
++               "initialisation failed with 0x%x",
++               agent.handle, chip_id, hsa_error_code);
++      return HSA_STATUS_SUCCESS;
+     }
+ 
+     runtime->image_managers_[agent.handle] = image_manager;
+@@ -279,7 +286,6 @@ ImageRuntime* ImageRuntime::CreateSingleton() {
+   }
+ 
+   assert(instance->kernarg_pool_.handle != 0);
+-  assert(instance->image_managers_.size() != 0);
+ 
+   get_instance().store(instance, std::memory_order_release);
+   return instance;
+@@ -362,8 +368,9 @@ hsa_status_t ImageRuntime::GetImageInfoMaxDimension(hsa_agent_t component,
+   // Image is only supported on a GPU device.
+ 
+   if (device_type == HSA_DEVICE_TYPE_GPU) {
+-    image_manager(component)->GetImageInfoMaxDimension(
+-        component, geometry, width, height, depth, array_size);
++    ImageManager* manager = image_manager(component);
++    if (manager == nullptr) return HSA_STATUS_ERROR_INVALID_AGENT;
++    manager->GetImageInfoMaxDimension(component, geometry, width, height, depth, array_size);
+   }
+ 
+   if (value_u32_v3 != NULL) {
+@@ -392,6 +399,8 @@ hsa_status_t ImageRuntime::GetImageCapability(
+ 
+   if (device_type == HSA_DEVICE_TYPE_GPU) {
+     ImageManager* manager = image_manager(component);
++    // Every path that sizes or creates an image from an agent comes through here first.
++    if (manager == nullptr) return HSA_STATUS_ERROR_INVALID_AGENT;
+     capability = manager->GetImageProperty(component, format, geometry).cap;
+   } else {
+     // Image is only supported on a GPU device.
+@@ -525,13 +534,16 @@ hsa_status_t ImageRuntime::CreateImageHandleWithLayout(
+ 
+   const metadata_amd_t* desc = reinterpret_cast<const metadata_amd_t*>(image_layout);
+ 
++  ImageManager* manager = image_manager(component);
++  if (manager == nullptr) return HSA_STATUS_ERROR_INVALID_AGENT;
++
+   Image* image = Image::Create(component);
+   image->component = component;
+   image->desc = image_descriptor;
+   image->permission = access_permission;
+   image->data = const_cast<void*>(image_data);
+   image->tile_mode = Image::TILED;
+-  hsa_status_t err=image_manager(component)->PopulateImageSrd(*image, desc);
++  hsa_status_t err = manager->PopulateImageSrd(*image, desc);
+   if(err!=HSA_STATUS_SUCCESS) {
+     Image::Destroy(image);
+     return err;
+@@ -702,6 +714,9 @@ hsa_status_t ImageRuntime::CreateSamplerHandle(
+     return HSA_STATUS_ERROR_INVALID_AGENT;
+   }
+ 
++  ImageManager* manager = image_manager(component);
++  if (manager == nullptr) return HSA_STATUS_ERROR_INVALID_AGENT;
++
+   Sampler* sampler = Sampler::Create(component);
+   if (sampler == NULL) {
+     return HSA_STATUS_ERROR_OUT_OF_RESOURCES;
+@@ -709,7 +724,7 @@ hsa_status_t ImageRuntime::CreateSamplerHandle(
+   sampler->component = component;
+   sampler->desc = sampler_descriptor;
+ 
+-  image_manager(component)->PopulateSamplerSrd(*sampler);
++  manager->PopulateSamplerSrd(*sampler);
+ 
+   sampler_handle.handle = sampler->Convert();
+ 

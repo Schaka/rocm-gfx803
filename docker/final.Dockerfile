@@ -10,13 +10,14 @@
 FROM python-base
 
 ARG GFX803_LINE
+ARG ROCM_ARCH
 ARG ROCM_CORE
 
 COPY --from=migraphx /opt/rocm /opt/rocm
 RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
     /gfx803-line verify /opt/rocm "${GFX803_LINE}"
 
-# migraphx already carries the same MIOpen and rocSOLVER files. Copying them
+# migraphx already carries the same MIOpen, rocSOLVER and rocSPARSE files. Copying them
 # again from their own images is what makes those inputs independently
 # selectable, and it is the copy the checks below are written against.
 #
@@ -26,6 +27,7 @@ RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
 # the path. It silently matches zero files instead of failing.
 COPY --from=miopen /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsolver /opt/rocm/${ROCM_CORE}/lib/librocsolver.so.* /opt/rocm/${ROCM_CORE}/lib/
+COPY --from=rocsparse /opt/rocm/${ROCM_CORE}/lib/librocsparse.so.* /opt/rocm/${ROCM_CORE}/lib/
 
 # The untouched base image's MIOpen, kept only as a size reference for the check.
 COPY --from=python-base /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /tmp/miopen-stock-ref/
@@ -34,6 +36,7 @@ COPY --from=sgemm-shim /opt/rocm/lib/libgfx803_sgemm_shim.so /opt/rocm/lib/
 COPY --from=rocr-clr /opt/rocm/lib /opt/rocm-clr-lib/
 
 RUN --mount=type=bind,source=scripts/build/final-rocm.sh,target=/scripts/build/final-rocm.sh \
+    --mount=type=bind,source=patches/llvm,target=/patches/llvm \
     /scripts/build/final-rocm.sh
 
 # libdrm2 and libdrm-amdgpu1: every ROCm library built here links the versioned
@@ -57,6 +60,20 @@ ENV HSA_OVERRIDE_GFX_VERSION=8.0.3
 ENV ROC_ENABLE_PRE_VEGA=1
 ENV TORCH_BLAS_PREFER_HIPBLASLT=0
 ENV LD_PRELOAD=/opt/rocm/lib/libgfx803_sgemm_shim.so
+
+# torch.utils.cpp_extension takes its offload targets from PYTORCH_ROCM_ARCH,
+# and without it from the GPUs that the build can see. A HIP extension built
+# where no card is visible, such as in a docker build, is otherwise compiled
+# for hipcc's default target, which is not gfx803, and it fails only once it
+# launches a kernel on the card.
+ENV PYTORCH_ROCM_ARCH=${ROCM_ARCH}
+
+# MIOpen's LightGBM solver ranker picks immediate-mode convolution solvers from
+# a model trained on no gfx8 card, and its solver list lacks six solvers that
+# run on gfx8, the restored Winograd ones among them. With it off, immediate
+# mode ranks by MIOpen's built-in WTI estimates, which is how the
+# hardware-tested ROCm 10.1 image chose.
+ENV MIOPEN_ENABLE_LGBM_SELECTOR=0
 
 # The vLLM ROCm platform plugin is gated on `import amdsmi`, and without it
 # vLLM resolves to UnspecifiedPlatform and fails with an error that names

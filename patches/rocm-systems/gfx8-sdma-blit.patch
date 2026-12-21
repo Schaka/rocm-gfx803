@@ -1,0 +1,322 @@
+ROCR-Runtime: give GFX7/GFX8 GPUs an SDMA blit again, with the ring and count protocol their SDMA engine
+uses, so that host-to-device and device-to-host copies run on the DMA engine
+instead of as shader waves.
+
+The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT). Verified on
+real hardware by spy1134 in that repository, against the same rocm-systems
+commit: RX 590 (gfx803), 2026-12-05, libhsa-runtime64 built with its four
+ROCR patches, mounted over the library of its ROCm 10.2 image (phase R4, its
+docs/migration/results/r4.md; results in its docs/migration/results/sdma.md) and
+of the llama.cpp image built on it, HSA_ENABLE_SDMA=1, host kernel 6.18.57
+LTS, each step in a fresh container, kernel log free of amdgpu and KFD
+messages after every step:
+  * an SDMA queue (KFD queue type 1) appears next to the compute queues as
+    soon as a HIP process copies more than CLR's 16 KiB blit-kernel limit;
+  * byte-exact copies, every byte read back by a kernel through mapped host
+    memory with 16 guard bytes on each side: 2,800 H2D (pinned and
+    pageable) / D2H (pinned and pageable) / D2D copies of 1 byte to
+    64 MiB + 7, sizes on both sides of the 0x3fffe0 packet limit and of
+    4 MiB, source and destination offsets 0-7 and 4093, sync and async;
+    three 1 GiB + 13 byte copies; 100,000 round trips of ~20 KB on two
+    threads with a stream each (two SDMA queues); 20,000 round trips on one
+    queue that took its write offset around the 1 MiB ring twice: 0 wrong
+    bytes; hipMemset / hipMemsetD32 fills at the same sizes right;
+  * the queue checks of tools/gate/bringup (rocminfo, HSA and HIP vector
+    adds of 10,000 dispatches, every queue size from 64 to 131,072 packets)
+    and the probes of tools/gate/runtime (cache crossings, load paths,
+    hostcall, copy churn through pinned, registered and pageable memory,
+    16 threads on one stream, kernels under queue eviction: 3.92 M launches
+    across 4,773
+    evictions) pass as with the stock library;
+  * bandwidth and overlap (HIP, pinned buffer, two non-blocking streams):
+    H2D 12.47 GiB/s at 64 MiB, 10.42 at 256 KiB, D2H 13.32, a 1 GiB copy
+    hidden 99-100% behind a 400 ms kernel;
+  * llama.cpp b12734 with MoE expert prefetch, 2,000-token prompt: Gemma 4
+    26B-A4B 363.8 -> 460.7 tok/s (ROCm 6.4.4: 451.6-457.6), Qwen3.6 35B-A3B
+    492.8 -> 587.3 (583.2-587.9); 66 of 66 generated texts identical to
+    those of the stock library.
+Not run: gfx7 (only a gfx8 card was available), SDMA with HSA_ENABLE_SDMA
+unset (the default stays off for gfx8), the rect copy and P2P paths.
+
+WHY
+---
+GpuAgent::CreateBlitSdma in this ROCR has cases for ISA majors 9 to 12 only.
+For gfx7/8 it hits the default case and returns no blit, and the runtime falls
+back to its blit kernel for every copy, also with HSA_ENABLE_SDMA=1. The KFD
+queues of such a process are compute queues only; no SDMA queue is created.
+
+A blit kernel copy runs as waves on the compute units. It competes with the
+computation for them instead of running beside it, and it is slower on its
+own. Measured on an RX 590 with a pinned host buffer and two non-blocking
+HIP streams (copies of 1 GiB in 3.5 MiB pieces against a 400 ms kernel on the
+other stream):
+
+                       H2D 64 MiB   H2D 256 KiB   D2H        copy hidden behind the kernel
+  ROCm 6.4.4, SDMA     12.42 GiB/s  10.76 GiB/s   13.33 GiB/s   99%
+  ROCm 6.4.4, kernel   10.52        6.22          8.03          2-33%
+  this ROCR, SDMA=1    10.47        6.06          7.88          20-23%
+
+A program that prefetches data on a second stream while the first computes
+(llama.cpp's MoE expert prefetch, for example) gains nothing: a Gemma 4
+26B-A4B 2,000-token prompt reads at 362 tok/s here against 452 on ROCm 6.4.4
+with SDMA.
+
+ROCm 6.4.4 created BlitSdmaV2V3 for majors 7 and 8: the same template as the
+SDMA 4 blit, instantiated with 32-bit ring indices that wrap at the end of the
+ring and a count field equal to the byte count. This ROCR rewrote BlitSdma
+around 64-bit monotonic pointers and count = bytes - 1 and dropped that
+instantiation. Creating the SDMA 4 blit for a gfx8 GPU as it is would be
+wrong in three ways:
+
+  * The GFX7/8 SDMA engine (SDMA 2.x/3.x) keeps its read and write pointers
+    as 32-bit byte offsets into the ring that wrap to 0 at the end of the
+    ring. KFD restores the write pointer from the 32-bit value in memory
+    when it maps the queue again (amdgpu_amdkfd_gfx_v8.c, kgd_hqd_sdma_load),
+    and the engine writes back a wrapped read offset. The monotonic 64-bit
+    indices of this template mean nothing to it once they pass the ring
+    size, and the free-space check against a wrapped read offset is wrong.
+  * The doorbell of a GFX7/8 queue is 4 bytes wide, and the doorbells of a
+    process's queues are packed 4 bytes apart in its doorbell page (libhsakmt
+    queues.c: DOORBELL_SIZE is 4 below gfx9). The 64-bit doorbell store of
+    this template also writes the doorbell of the neighbouring queue.
+  * SDMA 2.x/3.x read the count of LINEAR_COPY and CONSTANT_FILL as the byte
+    count (Linux sdma_v3_0_emit_copy_buffer: byte_count; sdma_v4_0: byte_count
+    - 1). With count = bytes - 1 every copy would move one byte too few.
+
+The packets themselves (copy, fill, fence, poll, atomic, timestamp, trap)
+have the same layout on SDMA 2.x/3.x as the SDMA 4 ones the template emits for
+gfx9; ROCm 6.4.4 used the same builders for both. HDP flush, GCR packets,
+broadcast, swap, multicast and rect copies stay off for gfx7/8, as the flags
+this ROCR derives from the ISA already have them (rect copies return
+HSA_STATUS_ERROR_INVALID_AGENT below gfx9).
+
+WHAT
+----
+  * amd_blit_sdma.h/.cpp, BlitSdma: a legacy_sdma_ flag, set in Initialize for
+    ISA majors below 9, and BlitSdmaV2V3, another name for the SDMA 4
+    instantiation, for those GPUs. With the flag set:
+      - the write pointer and the doorbell get the 32-bit wrapped byte
+        offset, through 32-bit stores;
+      - ReadIndex recovers the monotonic read index from the 32-bit read
+        offset and the commit index, which is always less than a ring ahead
+        of it (the ROCm 6.4.4 calculation); CanWriteUpto, PendingBytes and the
+        HSA_SDMA_WAIT_IDLE wait use it;
+      - the first index is read as 32 bits;
+      - LINEAR_COPY and CONSTANT_FILL counts are the byte count;
+      - Initialize logs "SDMA queue on node N uses the GFX7/8 ring protocol
+        (32-bit wrapping offsets, 4-byte doorbell, byte counts)" under the
+        SDMA log flag, which is also the marker the build checks for in the
+        compiled library.
+    Without the flag every path is the template's own.
+  * amd_gpu_agent.cpp, CreateBlitSdma: majors 7 and 8 create BlitSdmaV2V3,
+    with no copy size override (the largest packet is SDMA_PKT_COPY_LINEAR's
+    kMaxSize_, 0x3fffe0 bytes, inside the 22-bit count).
+
+The default for gfx8 is unchanged: InitDma enables SDMA there only with
+HSA_ENABLE_SDMA=1, as ROCm 6.4.4 did. An image that wants SDMA copies sets
+that variable.
+
+To check: with HSA_ENABLE_SDMA=1, the KFD queue list of a HIP process that
+copied more than 16 KiB to or from the card
+(/sys/class/kfd/kfd/proc/<pid>/queues/*/type) shows an SDMA queue (type 1),
+copies are byte-exact, and a copy on one stream overlaps a kernel on another.
+
+If you set HSA_ENABLE_SDMA=1, set ROC_CPU_WAIT_FOR_SIGNAL=1 as well. With user
+SDMA queues on gfx8, a copy that must wait for a running kernel parks the SDMA
+engine in a POLL_REGMEM packet that it does not leave. When another ROCm
+process shares the card, the page-table update that maps a kernel's scratch
+memory can land behind that poll on the same engine, the kernel never gets its
+scratch, and the driver resets the card after 10 seconds (`ring sdma0
+timeout`). ROC_CPU_WAIT_FOR_SIGNAL=1 makes CLR wait for such dependencies on
+the CPU, so no poll reaches the SDMA queue. spy1134 measured 720 model loads
+without a reset with it, and a reset on every one of 21 runs without it (that
+repository's docs/FINDINGS.md, "GPU resets from the SDMA engine").
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
+
+Applies to: rocm-systems release/therock-10.2 (commit
+43fa692e568e65a1fb84f2d1c74415b042839f10), after the chain of
+scripts/build/rocr-clr.sh up to gfx8-no-image-support. Apply with
+gfx8-sdma-blit.sh.
+
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h
+index 7d78197..e1325fb 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/inc/amd_blit_sdma.h
+@@ -379,6 +379,9 @@ template <bool useGCR, bool scopeFields> class BlitSdma : public BlitSdmaBase {
+   uint32_t WrapIntoRing(uint64_t index);
+   bool CanWriteUpto(uint64_t upto_index);
+ 
++  /// @brief Monotonic index (bytes) up to which the engine has read the ring.
++  uint64_t ReadIndex();
++
+   /// @brief Build fence command
+   void BuildFenceCommand(char* fence_command_addr, uint32_t* fence,
+                          uint32_t fence_value);
+@@ -573,11 +576,22 @@ template <bool useGCR, bool scopeFields> class BlitSdma : public BlitSdmaBase {
+ 
+   /// True if SDMA supports the linear wait/signal-indirect copy packet (gfx125+).
+   bool indirect_copy_supported_;
++
++  /// True for GFX7/8 (SDMA 2.x/3.x). Their engine keeps 32-bit read and write pointers as byte
++  /// offsets that wrap at the end of the ring, takes the new write offset through a 4-byte
++  /// doorbell, and reads the count field of copy and fill packets as a byte count rather than
++  /// the byte count minus one.
++  bool legacy_sdma_;
+ };
+ 
+ 
+ typedef BlitSdma<false, false> BlitSdmaV4;
+ 
++// GFX7/8 (SDMA 2.x/3.x). The copy, fill, fence, poll, atomic, timestamp and trap packets that
++// BlitSdmaV4 emits have the same layout there; the ring and count protocol differs and is selected
++// in Initialize (legacy_sdma_). Broadcast, swap, multicast and rect copies stay off for them.
++typedef BlitSdma<false, false> BlitSdmaV2V3;
++
+ // SDMA is connected to gL2.
+ typedef BlitSdma<true, false> BlitSdmaV5;
+ 
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp
+index d2bef05..7b970d9 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_blit_sdma.cpp
+@@ -146,7 +146,8 @@ BlitSdma<useGCR, scopeFields>::BlitSdma()
+       multicast_supported_(false),
+       is_gfx125plus_(false),
+       swap_supported_(false),
+-      indirect_copy_supported_(false) {
++      indirect_copy_supported_(false),
++      legacy_sdma_(false) {
+   std::memset(&queue_resource_, 0, sizeof(queue_resource_));
+ }
+ 
+@@ -203,6 +204,8 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::Initialize(const core::Agent& agent,
+ 
+   is_gfx125plus_ = (major == 12 && minor >= 5);
+ 
++  legacy_sdma_ = (major < 9);
++
+   // The linear wait/signal-indirect copy packet is available on gfx125+.
+   indirect_copy_supported_ = is_gfx125plus_;
+ 
+@@ -251,8 +254,13 @@ hsa_status_t BlitSdma<useGCR, scopeFields>::Initialize(const core::Agent& agent,
+   queue_rptr_ = reinterpret_cast<volatile uint64_t*>(queue_resource_.Queue_read_ptr);
+   queue_doorbell_ = reinterpret_cast<volatile uint64_t*>(queue_resource_.Queue_DoorBell);
+ 
+-  cached_reserve_index_ = *queue_wptr_;
++  cached_reserve_index_ = legacy_sdma_ ? *reinterpret_cast<volatile uint32_t*>(queue_wptr_)
++                                       : *queue_wptr_;
+   cached_commit_index_ = cached_reserve_index_;
++  if (legacy_sdma_)
++    LogPrint(HSA_AMD_LOG_FLAG_SDMA,
++             "SDMA queue on node %u uses the GFX7/8 ring protocol (32-bit wrapping offsets, "
++             "4-byte doorbell, byte counts)", agent_->node_id());
+ 
+   // Cache platform/flag checks to avoid pointer chasing in the hot path.
+   is_dxg_ = core::Runtime::runtime_singleton_->thunkLoader()->IsDXG();
+@@ -2007,20 +2015,29 @@ void BlitSdma<useGCR, scopeFields>::UpdateWriteAndDoorbellRegister(uint64_t curr
+         // TODO: remove when sdma wpointer issue is resolved.
+         // Wait until the SDMA engine finish processing all packets before
+         // updating the wptr and doorbell.
+-        while (WrapIntoRing(*queue_rptr_) != WrapIntoRing(curr_index)) {
++        while (WrapIntoRing(ReadIndex()) != WrapIntoRing(curr_index)) {
+           os::YieldThread();
+         }
+       }
+ 
+-      // Update write pointer and doorbell register.
+-      *queue_wptr_ = new_index;
+-
+-      // Keep compiler ordering between wptr and doorbell writes. On x86 with
+-      // WB/coherent queue state, hardware ordering ensures the device observes
+-      // the wptr update before processing the doorbell.
+-      // this is ensured by release semantics
+-      // Atomic write to prevent TSAN race when multiple threads ring doorbell
+-      atomic::Store(queue_doorbell_, new_index, std::memory_order_release);
++      if (legacy_sdma_) {
++        // The engine takes a byte offset into the ring. The doorbell is 4 bytes wide and packed
++        // next to the other queues' doorbells, so a 64-bit store would ring a neighbour too.
++        const uint32_t hw_index = WrapIntoRing(new_index);
++        *reinterpret_cast<volatile uint32_t*>(queue_wptr_) = hw_index;
++        atomic::Store(reinterpret_cast<volatile uint32_t*>(queue_doorbell_), hw_index,
++                      std::memory_order_release);
++      } else {
++        // Update write pointer and doorbell register.
++        *queue_wptr_ = new_index;
++
++        // Keep compiler ordering between wptr and doorbell writes. On x86 with
++        // WB/coherent queue state, hardware ordering ensures the device observes
++        // the wptr update before processing the doorbell.
++        // this is ensured by release semantics
++        // Atomic write to prevent TSAN race when multiple threads ring doorbell
++        atomic::Store(queue_doorbell_, new_index, std::memory_order_release);
++      }
+       if (needs_kmt_doorbell_) {
+         HSAKMT_CALL(hsaKmtQueueRingDoorbell(queue_resource_.QueueId, new_index));
+       }
+@@ -2086,9 +2103,19 @@ template <bool useGCR, bool scopeFields> uint32_t BlitSdma<useGCR, scopeFields>:
+   return index & (kQueueSize - 1);
+ }
+ 
++template <bool useGCR, bool scopeFields> uint64_t BlitSdma<useGCR, scopeFields>::ReadIndex() {
++  if (!legacy_sdma_) return *queue_rptr_;
++
++  // The engine writes back a 32-bit offset into the ring. The commit index is always less than
++  // kQueueSize ahead of it, which recovers the monotonic index.
++  const uint32_t hw_read_offset = *reinterpret_cast<volatile uint32_t*>(queue_rptr_);
++  const uint64_t commit_index = atomic::Load(&cached_commit_index_, std::memory_order_relaxed);
++  return commit_index - WrapIntoRing(commit_index - hw_read_offset);
++}
++
+ template <bool useGCR, bool scopeFields> bool BlitSdma<useGCR, scopeFields>::CanWriteUpto(uint64_t upto_index) {
+   // Get/calculate the monotonic read index.
+-  uint64_t hw_read_index = *queue_rptr_;
++  uint64_t hw_read_index = ReadIndex();
+ 
+   // Check whether the read pointer has passed the given index.
+   // At most we can submit (kQueueSize - 1) bytes at a time.
+@@ -2165,7 +2192,8 @@ void BlitSdma<useGCR, scopeFields>::BuildCopyCommand(char* cmd_addr, uint32_t nu
+     if (max_copy_size == max_single_linear_copy_size_)
+       packet_addr->COUNT_UNION.count_ext.count = copy_size - 1; /* count is 1-based */
+     else
+-      packet_addr->COUNT_UNION.count.count = copy_size - 1; /* count is 1-based */
++      /* count is 1-based, except on GFX7/8 */
++      packet_addr->COUNT_UNION.count.count = legacy_sdma_ ? copy_size : copy_size - 1;
+ 
+     if (scopeFields) {
+       packet_addr->PARAMETER_UNION.dst_scope = SDMA_MEMORY_SCOPE_SYS;
+@@ -2629,8 +2657,8 @@ void BlitSdma<useGCR, scopeFields>::BuildFillCommand(char* cmd_addr, uint32_t nu
+ 
+     packet_addr->DATA_UNION.src_data_31_0 = value;
+ 
+-    /* count is 1-based */
+-    packet_addr->COUNT_UNION.count = (fill_count - 1) * sizeof(uint32_t);
++    /* count is 1-based, except on GFX7/8 */
++    packet_addr->COUNT_UNION.count = (legacy_sdma_ ? fill_count : fill_count - 1) * sizeof(uint32_t);
+ 
+     packet_addr++;
+     cur_ptr += fill_count * sizeof(uint32_t);
+@@ -3029,7 +3057,7 @@ template <bool useGCR, bool scopeFields> void BlitSdma<useGCR, scopeFields>::Bui
+ 
+ template <bool useGCR, bool scopeFields> uint64_t BlitSdma<useGCR, scopeFields>::PendingBytes() {
+   uint64_t commit = atomic::Load(&cached_commit_index_, std::memory_order_acquire);
+-  uint64_t hw_read_index = *queue_rptr_;
++  uint64_t hw_read_index = ReadIndex();
+ 
+   if (commit == hw_read_index) return 0;
+   return bytes_queued_ - bytes_written_[WrapIntoRing(hw_read_index)];
+diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
+index 5ac77e3..dfeda12 100644
+--- a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
++++ b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_gpu_agent.cpp
+@@ -875,6 +875,10 @@ core::Blit* GpuAgent::CreateBlitSdma(bool use_xgmi, int rec_eng) {
+   auto isDXG = core::Runtime::runtime_singleton_->thunkLoader()->IsDXG();
+ 
+   switch (supported_isas()[0]->GetMajorVersion()) {
++    case 7:
++    case 8:
++      sdma = new BlitSdmaV2V3();
++      break;
+     case 9:
+       sdma = new BlitSdmaV4();
+       copy_size_override = (supported_isas()[0]->GetMinorVersion() >= 4 ||

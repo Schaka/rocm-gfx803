@@ -56,6 +56,13 @@ reaches but a future one may.
 - `kthvalue_sweep.cpp`: the k-th smallest value and its index along an axis.
   `IsImprovementOverROCm` requires the reduce dim to be the last, contiguous axis
   with size at least 300.
+- `wgm_sweep.cpp`: rocBLAS rather than MIOpen. It forces every rocBLAS solution
+  for 17 fp32 and fp64 shapes in all four transposes, by index, against a CPU
+  product in double, and prints one CSV row per shape and solution. It is the
+  check for the Tensile assembly kernels with WorkGroupMapping > 1. Run it
+  without the SGEMM shim (`env -u LD_PRELOAD`), so that rocBLAS's own kernels
+  run. It is not part of `run_all.sh`. It comes from spy1134's
+  https://github.com/spy1134/rocm-gfx803 (MIT).
 
 These are deliberately not covered: `adam`, `prelu` (no forward solver in this
 group, backward only), `getitem`, `multimarginloss`, and `softmarginloss`. They

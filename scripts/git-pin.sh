@@ -15,23 +15,39 @@
 # arbitrary SHA and a full-history clone of pytorch to resolve one tip is not worth
 # the fetch. So this does init, fetch, and checkout instead of git clone.
 #
-# usage: git-pin.sh <dest> <url> <ref> [sha]
+# Paths after the commit argument make the checkout sparse, for a monorepo such
+# as llvm-project, of which a stage needs a few top-level directories.
+#
+# usage: git-pin.sh <dest> <url> <ref> [sha] [sparse-path...]
 set -eu
 
 dest="$1"
 url="$2"
 ref="$3"
 sha="${4:-}"
+shift 3
+[ "$#" -gt 0 ] && shift
+
+# A component without a release branch pins a bare commit as its ref, and
+# ls-remote below can only look up branches and tags.
+if [ -z "$sha" ] && printf '%s' "$ref" | grep -qE '^[0-9a-fA-F]{40}$'; then
+    sha="$ref"
+fi
 
 git init -q "$dest"
 git -C "$dest" remote add origin "$url"
+filter=""
+if [ "$#" -gt 0 ]; then
+    git -C "$dest" sparse-checkout set "$@"
+    filter="--filter=blob:none"
+fi
 
 if [ -n "$sha" ]; then
     case "$sha" in
         *[!0-9a-fA-F]*) echo "git-pin: SHA argument is not hex: $sha" >&2; exit 1 ;;
     esac
     [ "${#sha}" -eq 40 ] || { echo "git-pin: expected a 40-char commit, got: $sha" >&2; exit 1; }
-    git -C "$dest" fetch -q --depth 1 origin "$sha"
+    git -C "$dest" fetch -q --depth 1 $filter origin "$sha"
     git -C "$dest" checkout -q --detach FETCH_HEAD
 else
     # No resolved commit, so follow the named ref itself. This is deliberately loud,
@@ -51,7 +67,7 @@ else
     fi
     # One fixed local name, because a ref like release/2.14 contains a slash and a
     # tag and a branch of the same name would otherwise land in different places.
-    git -C "$dest" fetch -q --depth 1 origin "+$want:refs/remotes/origin/pinned"
+    git -C "$dest" fetch -q --depth 1 $filter origin "+$want:refs/remotes/origin/pinned"
     git -C "$dest" checkout -q --detach refs/remotes/origin/pinned
     echo "git-pin: $ref resolved to $want" >&2
 fi

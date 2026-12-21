@@ -23,12 +23,14 @@ for p in \
     va-reuse-defer-mapping \
     va-reuse-defer-noremap \
     pinned-release-system-scope \
-    graph-replay-batch-chunk-deadlock \
     d2h-staged-copy \
     d2h-null-dsthost \
     h2d-staged-copy \
     aql-ring-queue-full-workaround \
-    gfx803-tc-invalidate-acquire-mem
+    gfx8-no-image-support \
+    gfx8-sdma-blit \
+    gfx803-tc-invalidate-acquire-mem \
+    paged-host-mem-private
 do
     sh "/patches/rocm-systems/${p}.sh" "$SRC"
 done

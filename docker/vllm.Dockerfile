@@ -7,8 +7,9 @@
 # Needs no patched rocBLAS, MIOpen or rocSOLVER: vllm/CMakeLists.txt links only
 # libamdhip64 at build time (the only find_package(HIP)-driven link target in
 # that file), the same load-bearing fact that lets docker/triton.Dockerfile
-# skip migraphx's tree too. python-base's own stock ROCm install already
-# carries hipcc and the HIP headers that build needs. It does need PyTorch,
+# skip migraphx's tree too. python-base's ROCm install, the base image's with
+# the patched code generator, already carries hipcc and the HIP headers that
+# build needs. It does need PyTorch,
 # because vllm/setup.py imports torch and compiles its extension against it,
 # so it takes the trimmed pytorch-wheels image rather than the full one.
 #

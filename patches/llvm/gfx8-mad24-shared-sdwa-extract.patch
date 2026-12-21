@@ -1,0 +1,359 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841, with 0001-0009): on
+gfx8 a 24-bit multiply-add is selected as v_mad_i32_i24 again when its
+SDWA-foldable operand is an extract shared by several multiplies
+
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT), where it is
+patch 0010. The numbers 0001 to 0010 in this header follow that repository's
+order, which is also the order in which scripts/build/llvm.sh applies the
+patches here: 0001 callee-implicit-kernarg, 0002 gfx8-flat-lds-m0, 0003
+gfx8-dynamic-lds-align, 0004 gfx8-carry-add-sub-clamp, 0005
+gfx8-m0-preserved-across-calls, 0006 gfx8-no-i8-slp-vf, 0007
+sched-remat-revert-spilling-region, 0008 sched-revert-by-summed-excess, 0009
+gfx8-half-cast-cost, 0010 gfx8-mad24-shared-sdwa-extract. Paths under docs/ and
+tools/, and Dockerfile-Ollama, are in that repository. NOT YET RE-VERIFIED ON
+REAL HARDWARE in this repository's image.
+
+Scope: subtargets with SDWA and without v_add3_u32, which is gfx8.
+
+WHY
+---
+llama.cpp b12734's MUL_MAT with q4_K weights at 9 to 127 src1 columns runs
+the MMQ kernel mul_mat_q<Q4_K, J=16>. Built by the ROCm 10.2 compiler it
+takes 9-10x as long per call as built by 6.4.4's (test-backend-ops perf,
+q4_K 14336x4096, src1 columns 9 / 16 / 17 / 32 / 33: 9,608 / 9,618 /
+20,239 / 20,260 / 29,841 us against 1,070 / 1,088 / 2,016 / 2,039 /
+2,963 us), and chat-length prompts of 19-58 tokens read 1.2-1.9x slower
+end to end on Gemma 4 26B-A4B and Qwen3.6 35B-A3B. The kernel's inner loop
+(the k01 loop of the q4_K x q8_1 dot product) went from 1,127 instructions
+without scratch access to 1,794 instructions with 253 scratch loads and
+stores per iteration, 704 bytes of scratch per lane.
+
+The cause is upstream commit 797fc5dde02d ("[AMDGPU] Prefer mul24 over mad24
+on SDWA targets", #193033). Instruction selection no longer forms
+v_mad_i32_i24 from add(mul_i24(a, b), c) when a or b is a byte or halfword
+extract (sign_extend_inreg, and 0xff/0xffff, shift by a multiple of 8),
+because mad24 has no SDWA form; the extract is meant to fold into an SDWA
+v_mul_i32_i24 instead, followed by a separate add. That is one instruction
+less when the extract has no other reader. The commit's tests (idot2, idot4s,
+idot4u, idot8s, idot8u) are dot products in which nearly every multiply has
+such an extract of its own on at least one side.
+In the q4_K kernel every sign-extended q8_1 byte feeds two multiplies (two
+row groups of the tile) and every 4-bit weight nibble four (four column
+groups). After this commit each of the 2,048 products of an iteration is an
+SDWA multiply plus an add instead of one mad24 behind a shared extract, and
+the kernel no longer fits its 128 VGPRs: the register allocator splits the
+nibbles' live ranges (92 extra moves per iteration) and spills.
+
+The same IR through 6.4.4's code generator, or through this compiler with
+the sdwa feature off (which makes the operand test fail, so mad24 is formed),
+gives the old code. The pre-selection IR of the kernel is the same in both
+compilers, and turning the scheduler off does not remove the spills.
+
+Counting instructions per product on gfx8: an SDWA multiply and its add are
+2; a mad24 is 1 plus its share of the extracts, which is 1 for a single-use
+extract and at most 1/2 for a shared one. The upstream choice is right for an
+extract that only its multiply reads (once, or as both factors of a square)
+and wrong for a shared one. A multiply whose other operand is an extract of
+its own keeps the SDWA form, because that operand folds for free there and
+would cost a whole extract in front of a mad24. From gfx9 on,
+pairs of the adds become one v_add3_u32, so the SDWA form costs 1.5 per
+product there and the comparison is closer; that case is not measured, so the
+rule is limited to gfx8.
+
+WHAT
+----
+AMDGPUDAGToDAGISel::isSDWAOperand, which only the BinOp_no_sdwa pattern
+fragment of IMad24Pat/UMad24Pat calls: on subtargets before GFX9, an operand
+node that more than one node reads does not count as SDWA-foldable (a square
+reads its extract twice from one node and still counts). A multiply with an
+extract of its own on either side still becomes an SDWA multiply; one whose
+only extracts are shared becomes a mad24, as before the upstream commit. The
+hidden option -amdgpu-gfx8-mad24-shared-extract=0 restores the upstream
+behaviour, so one toolchain can build both variants for a comparison on the
+card. test/CodeGen/AMDGPU/mad24-shared-sdwa-extract.ll covers a single-use
+extract, a square, an extract shared by two multiplies (the q4_K shape), and
+a shared extract paired with one of the multiply's own, on gfx803 with the
+rule on and off and on gfx900. The GFX8 checks of two functions of
+idot4s.ll and idot4u.ll (idot4_acc32_3src_3ele_src0, udot4_acc32_3src_3ele_src0)
+change and are regenerated here with utils/update_llc_test_checks.py: there one
+byte is both factors of a square and a factor of a second product, so the
+square becomes extract + mad24 instead of SDWA multiply + add; the same six
+VALU instructions as before, in a different order (one s_waitcnt more).
+
+patches/llvm/check-codegen.sh compiles one sign-extended byte shared by
+two 24-bit multiply-adds with 4-bit factors: the stock selector emits two
+v_mul_i32_i24_sdwa and two adds, this patch one v_bfe_i32 and two
+v_mad_i32_i24, and the option set to 0 the stock code again.
+
+VERIFICATION
+Compile level, gfx803, this patch on top of 0001-0009: llc builds; the
+new test passes on all three RUN lines; CodeGen/AMDGPU lit has no failure that
+the tree without this patch does not have (with the two regenerated idot
+tests); the probe gives v_bfe_i32 + 2
+v_mad_i32_i24 by default, 2 v_mul_i32_i24_sdwa with the option at 0, and 2
+v_mul_i32_i24_sdwa + v_add3_u32 on gfx900. Which multiplies the rule turns
+into mad24 was read from the operand use counts in the selected machine code
+of the q4_K kernels: mul_mat_q<Q4_K, 16>, 2,048 multiplies, each with a
+sign-extended byte of 2 uses and a nibble of 4 uses, so all become mad24;
+mul_mat_q<Q4_K, 8>, 512 multiplies with a single-use byte, so none change.
+For the Q4_K J16 kernels that is the same code as the sdwa feature off:
+mul_mat_q<Q4_K, 16, stream-k> 6,172 instructions / 206 scratch accesses (ROCm
+10.2 stock 8,764 / 1,211; 6.4.4 6,134 / 201), inner loop 1,121 instructions
+without scratch. mul_mat_q<Q8_0, 64>: both bytes shared (2 and 8 uses), inner
+loops 13-17% shorter than stock; mul_mat_q<Q8_0, 8>: one single-use byte,
+unchanged.
+Card, with that stand-in (llama.cpp b12734 on the ROCm 10.2 base, only
+mmq-instance-q4_k.cu compiled with the sdwa feature off), test-backend-ops
+perf, q4_K 14336x4096, src1 columns 9 / 16 / 17 / 32 / 33: 1,011 / 1,023 /
+1,923 / 1,950 / 2,708 us (stock 10.2 as above); 8 and 512 columns
+unchanged; MUL_MAT q4_K 135/135 and MUL_MAT_ID q4_K 90/90 right. End to end,
+two rounds per model: 19-58 token prompts read 1.22-1.86x faster on Gemma 4
+26B-A4B and Qwen3.6 35B-A3B, 2k and 8k prompts unchanged (0.99-1.01).
+Card, with this patch (llama.cpp b12734 built by the ROCm 10.2 toolchain
+carrying 0001-0010, against the same build by 0001-0009): q4_K 14336x4096,
+src1 columns 9 / 16 / 17 / 32 / 33: 1,023 / 1,039 / 1,843 / 1,836 / 2,580 us
+against 9,595 / 9,618 / 20,309 / 20,321 / 29,945 us; 8 columns equal (802 /
+800 us). test-backend-ops all ops 3,800 + 4,401 + 7,773 + 5,030, the gfx803
+list 6,421, skipped-expert ids 1,178 and fully masked attention rows 6,421:
+all right. The off switch was not run on the card.
+
+diff --git a/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp b/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
+--- a/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
++++ b/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
+@@ -26,6 +26,7 @@
+ #include "llvm/CodeGen/SelectionDAGNodes.h"
+ #include "llvm/IR/IntrinsicsAMDGPU.h"
+ #include "llvm/InitializePasses.h"
++#include "llvm/Support/CommandLine.h"
+ #include "llvm/Support/ErrorHandling.h"
+ 
+ #ifdef EXPENSIVE_CHECKS
+@@ -37,6 +38,12 @@
+ 
+ using namespace llvm;
+ 
++static cl::opt<bool> GFX8Mad24SharedExtract(
++    "amdgpu-gfx8-mad24-shared-extract", cl::Hidden,
++    cl::desc("On gfx8, form mad24 when the multiply's SDWA-foldable operand "
++             "has other users"),
++    cl::init(true));
++
+ //===----------------------------------------------------------------------===//
+ // Instruction Selector Implementation
+ //===----------------------------------------------------------------------===//
+@@ -909,6 +916,17 @@
+   if (!Subtarget->hasSDWA())
+     return false;
+ 
++  // mad24 has no SDWA form, so an SDWA multiply costs a separate add. With an
++  // extract that only this multiply reads (once, or as both factors of a
++  // square) that is still one instruction less than extract + mad24. An
++  // extract shared with other nodes costs only a fraction of an instruction
++  // per multiply, so mad24 wins; gfx9 and later can pair the adds into
++  // v_add3_u32, which changes that count, gfx8 cannot.
++  if (GFX8Mad24SharedExtract &&
++      Subtarget->getGeneration() < AMDGPUSubtarget::GFX9 &&
++      !all_equal(N->users()))
++    return false;
++
+   if (N->getOpcode() == ISD::SIGN_EXTEND_INREG) {
+     EVT VT = cast<VTSDNode>(N->getOperand(1))->getVT();
+     return VT.getScalarSizeInBits() == 8 || VT.getScalarSizeInBits() == 16;
+diff --git a/llvm/test/CodeGen/AMDGPU/idot4s.ll b/llvm/test/CodeGen/AMDGPU/idot4s.ll
+--- a/llvm/test/CodeGen/AMDGPU/idot4s.ll
++++ b/llvm/test/CodeGen/AMDGPU/idot4s.ll
+@@ -2782,30 +2782,31 @@ define amdgpu_kernel void @idot4_acc32_3src_3ele_src0(ptr addrspace(1) %src1,
+ ; GFX8-LABEL: idot4_acc32_3src_3ele_src0:
+ ; GFX8:       ; %bb.0: ; %entry
+ ; GFX8-NEXT:    s_load_dwordx8 s[0:7], s[4:5], 0x24
+-; GFX8-NEXT:    v_lshlrev_b32_e32 v2, 2, v0
++; GFX8-NEXT:    v_lshlrev_b32_e32 v4, 2, v0
+ ; GFX8-NEXT:    s_waitcnt lgkmcnt(0)
+ ; GFX8-NEXT:    v_mov_b32_e32 v1, s1
+-; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s0, v2
+-; GFX8-NEXT:    v_addc_u32_e32 v1, vcc, 0, v1, vcc
+-; GFX8-NEXT:    flat_load_dword v3, v[0:1]
+-; GFX8-NEXT:    v_mov_b32_e32 v1, s3
+-; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s2, v2
+-; GFX8-NEXT:    v_addc_u32_e32 v1, vcc, 0, v1, vcc
+-; GFX8-NEXT:    flat_load_dword v4, v[0:1]
+-; GFX8-NEXT:    v_mov_b32_e32 v1, s5
+-; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s4, v2
++; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s0, v4
+ ; GFX8-NEXT:    v_addc_u32_e32 v1, vcc, 0, v1, vcc
++; GFX8-NEXT:    v_mov_b32_e32 v3, s3
++; GFX8-NEXT:    v_add_u32_e32 v2, vcc, s2, v4
++; GFX8-NEXT:    v_addc_u32_e32 v3, vcc, 0, v3, vcc
++; GFX8-NEXT:    flat_load_dword v5, v[2:3]
++; GFX8-NEXT:    v_mov_b32_e32 v3, s5
++; GFX8-NEXT:    v_add_u32_e32 v2, vcc, s4, v4
++; GFX8-NEXT:    v_addc_u32_e32 v3, vcc, 0, v3, vcc
++; GFX8-NEXT:    flat_load_dword v2, v[2:3]
+ ; GFX8-NEXT:    flat_load_dword v0, v[0:1]
+ ; GFX8-NEXT:    s_load_dword s0, s[6:7], 0x0
++; GFX8-NEXT:    s_waitcnt vmcnt(2)
++; GFX8-NEXT:    v_bfe_i32 v1, v5, 8, 8
+ ; GFX8-NEXT:    s_waitcnt vmcnt(1)
+-; GFX8-NEXT:    v_mul_i32_i24_sdwa v1, sext(v4), sext(v4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1
+-; GFX8-NEXT:    v_mul_i32_i24_sdwa v2, sext(v3), sext(v4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1
+-; GFX8-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX8-NEXT:    v_add_u32_e32 v1, vcc, s0, v1
+-; GFX8-NEXT:    v_add_u32_e32 v1, vcc, v1, v2
++; GFX8-NEXT:    v_mul_i32_i24_sdwa v2, sext(v5), sext(v2) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2
+ ; GFX8-NEXT:    s_waitcnt vmcnt(0)
+-; GFX8-NEXT:    v_mul_i32_i24_sdwa v0, sext(v4), sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2
+-; GFX8-NEXT:    v_add_u32_e32 v2, vcc, v1, v0
++; GFX8-NEXT:    v_mul_i32_i24_sdwa v0, sext(v0), v1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:DWORD
++; GFX8-NEXT:    s_waitcnt lgkmcnt(0)
++; GFX8-NEXT:    v_mad_i32_i24 v1, v1, v1, s0
++; GFX8-NEXT:    v_add_u32_e32 v0, vcc, v1, v0
++; GFX8-NEXT:    v_add_u32_e32 v2, vcc, v0, v2
+ ; GFX8-NEXT:    v_mov_b32_e32 v0, s6
+ ; GFX8-NEXT:    v_mov_b32_e32 v1, s7
+ ; GFX8-NEXT:    flat_store_dword v[0:1], v2
+diff --git a/llvm/test/CodeGen/AMDGPU/idot4u.ll b/llvm/test/CodeGen/AMDGPU/idot4u.ll
+--- a/llvm/test/CodeGen/AMDGPU/idot4u.ll
++++ b/llvm/test/CodeGen/AMDGPU/idot4u.ll
+@@ -4324,30 +4324,31 @@ define amdgpu_kernel void @udot4_acc32_3src_3ele_src0(ptr addrspace(1) %src1,
+ ; GFX8-LABEL: udot4_acc32_3src_3ele_src0:
+ ; GFX8:       ; %bb.0: ; %entry
+ ; GFX8-NEXT:    s_load_dwordx8 s[0:7], s[4:5], 0x24
+-; GFX8-NEXT:    v_lshlrev_b32_e32 v2, 2, v0
++; GFX8-NEXT:    v_lshlrev_b32_e32 v4, 2, v0
+ ; GFX8-NEXT:    s_waitcnt lgkmcnt(0)
+ ; GFX8-NEXT:    v_mov_b32_e32 v1, s1
+-; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s0, v2
+-; GFX8-NEXT:    v_addc_u32_e32 v1, vcc, 0, v1, vcc
+-; GFX8-NEXT:    flat_load_dword v3, v[0:1]
+-; GFX8-NEXT:    v_mov_b32_e32 v1, s3
+-; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s2, v2
+-; GFX8-NEXT:    v_addc_u32_e32 v1, vcc, 0, v1, vcc
+-; GFX8-NEXT:    flat_load_dword v4, v[0:1]
+-; GFX8-NEXT:    v_mov_b32_e32 v1, s5
+-; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s4, v2
++; GFX8-NEXT:    v_add_u32_e32 v0, vcc, s0, v4
+ ; GFX8-NEXT:    v_addc_u32_e32 v1, vcc, 0, v1, vcc
++; GFX8-NEXT:    v_mov_b32_e32 v3, s3
++; GFX8-NEXT:    v_add_u32_e32 v2, vcc, s2, v4
++; GFX8-NEXT:    v_addc_u32_e32 v3, vcc, 0, v3, vcc
++; GFX8-NEXT:    flat_load_dword v5, v[2:3]
++; GFX8-NEXT:    v_mov_b32_e32 v3, s5
++; GFX8-NEXT:    v_add_u32_e32 v2, vcc, s4, v4
++; GFX8-NEXT:    v_addc_u32_e32 v3, vcc, 0, v3, vcc
++; GFX8-NEXT:    flat_load_dword v2, v[2:3]
+ ; GFX8-NEXT:    flat_load_dword v0, v[0:1]
+ ; GFX8-NEXT:    s_load_dword s0, s[6:7], 0x0
++; GFX8-NEXT:    s_waitcnt vmcnt(2)
++; GFX8-NEXT:    v_bfe_u32 v1, v5, 8, 8
+ ; GFX8-NEXT:    s_waitcnt vmcnt(1)
+-; GFX8-NEXT:    v_mul_u32_u24_sdwa v1, v4, v4 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1
+-; GFX8-NEXT:    v_mul_u32_u24_sdwa v2, v3, v4 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1
+-; GFX8-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX8-NEXT:    v_add_u32_e32 v1, vcc, s0, v1
+-; GFX8-NEXT:    v_add_u32_e32 v1, vcc, v1, v2
++; GFX8-NEXT:    v_mul_u32_u24_sdwa v2, v5, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2
+ ; GFX8-NEXT:    s_waitcnt vmcnt(0)
+-; GFX8-NEXT:    v_mul_u32_u24_sdwa v0, v4, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_2
+-; GFX8-NEXT:    v_add_u32_e32 v2, vcc, v1, v0
++; GFX8-NEXT:    v_mul_u32_u24_sdwa v0, v0, v1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:DWORD
++; GFX8-NEXT:    s_waitcnt lgkmcnt(0)
++; GFX8-NEXT:    v_mad_u32_u24 v1, v1, v1, s0
++; GFX8-NEXT:    v_add_u32_e32 v0, vcc, v1, v0
++; GFX8-NEXT:    v_add_u32_e32 v2, vcc, v0, v2
+ ; GFX8-NEXT:    v_mov_b32_e32 v0, s6
+ ; GFX8-NEXT:    v_mov_b32_e32 v1, s7
+ ; GFX8-NEXT:    flat_store_dword v[0:1], v2
+diff --git a/llvm/test/CodeGen/AMDGPU/mad24-shared-sdwa-extract.ll b/llvm/test/CodeGen/AMDGPU/mad24-shared-sdwa-extract.ll
+new file mode 100644
+--- /dev/null
++++ b/llvm/test/CodeGen/AMDGPU/mad24-shared-sdwa-extract.ll
+@@ -0,0 +1,89 @@
++; RUN: llc -mtriple=amdgpu8.03-amd-amdhsa < %s | FileCheck -check-prefixes=GCN,GFX8 %s
++; RUN: llc -mtriple=amdgpu8.03-amd-amdhsa -amdgpu-gfx8-mad24-shared-extract=0 < %s | FileCheck -check-prefixes=GCN,SDWA %s
++; RUN: llc -mtriple=amdgpu9.00-amd-amdhsa < %s | FileCheck -check-prefixes=GCN,SDWA %s
++
++; A byte extract that feeds only one 24-bit multiply folds into an SDWA
++; multiply on every SDWA target.
++; GCN-LABEL: {{^}}single_use:
++; GCN: v_mul_i32_i24_sdwa v{{[0-9]+}}, sext(v{{[0-9]+}}), sext(v{{[0-9]+}}) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1
++; GCN-NOT: v_mad_i32_i24
++define void @single_use(ptr addrspace(1) %p, i32 %a, i32 %b, i32 %c) {
++  %va = bitcast i32 %a to <4 x i8>
++  %vb = bitcast i32 %b to <4 x i8>
++  %a1 = extractelement <4 x i8> %va, i64 1
++  %b1 = extractelement <4 x i8> %vb, i64 1
++  %as = sext i8 %a1 to i32
++  %bs = sext i8 %b1 to i32
++  %m = call i32 @llvm.amdgcn.mul.i24.i32(i32 %as, i32 %bs)
++  %s = add nsw i32 %m, %c
++  store i32 %s, ptr addrspace(1) %p
++  ret void
++}
++
++; A byte extract that is both factors of one multiply has no other reader, so
++; it still folds into the SDWA multiply.
++; GCN-LABEL: {{^}}square:
++; GCN: v_mul_i32_i24_sdwa v{{[0-9]+}}, sext(v{{[0-9]+}}), sext(v{{[0-9]+}}) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:BYTE_1
++; GCN-NOT: v_mad_i32_i24
++define void @square(ptr addrspace(1) %p, i32 %a, i32 %c) {
++  %va = bitcast i32 %a to <4 x i8>
++  %a1 = extractelement <4 x i8> %va, i64 1
++  %as = sext i8 %a1 to i32
++  %m = call i32 @llvm.amdgcn.mul.i24.i32(i32 %as, i32 %as)
++  %s = add nsw i32 %m, %c
++  store i32 %s, ptr addrspace(1) %p
++  ret void
++}
++
++; One byte extract shared by two multiplies whose other operand is a nibble
++; (the shape of the q4_K x q8_1 dot product in llama.cpp's MMQ kernels): on
++; gfx8 the extract is done once and both products become mad24.
++; GCN-LABEL: {{^}}shared_byte:
++; GFX8: v_bfe_i32 [[Y:v[0-9]+]], v{{[0-9]+}}, 8, 8
++; GFX8-DAG: v_mad_i32_i24 v{{[0-9]+}}, v{{[0-9]+}}, [[Y]], v{{[0-9]+}}
++; GFX8-DAG: v_mad_i32_i24 v{{[0-9]+}}, v{{[0-9]+}}, [[Y]], v{{[0-9]+}}
++; GFX8-NOT: v_mul_i32_i24
++; SDWA-COUNT-2: v_mul_i32_i24_sdwa v{{[0-9]+}}, v{{[0-9]+}}, sext(v{{[0-9]+}}) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:BYTE_1
++; SDWA-NOT: v_mad_i32_i24
++define void @shared_byte(ptr addrspace(1) %p, i32 %x0, i32 %x1, i32 %y, i32 %c0, i32 %c1) {
++  %vy = bitcast i32 %y to <4 x i8>
++  %y1 = extractelement <4 x i8> %vy, i64 1
++  %ys = sext i8 %y1 to i32
++  %xa = and i32 %x0, 15
++  %xb = and i32 %x1, 15
++  %m0 = call i32 @llvm.amdgcn.mul.i24.i32(i32 %xa, i32 %ys)
++  %s0 = add nsw i32 %m0, %c0
++  %m1 = call i32 @llvm.amdgcn.mul.i24.i32(i32 %xb, i32 %ys)
++  %s1 = add nsw i32 %m1, %c1
++  %p1 = getelementptr i32, ptr addrspace(1) %p, i64 1
++  store i32 %s0, ptr addrspace(1) %p
++  store i32 %s1, ptr addrspace(1) %p1
++  ret void
++}
++
++; A shared extract on one side and a single-use one on the other: the
++; single-use extract folds for free, so the SDWA multiply stays.
++; GCN-LABEL: {{^}}shared_and_single:
++; GCN-COUNT-2: v_mul_i32_i24_sdwa v{{[0-9]+}}, sext(v{{[0-9]+}}), sext(v{{[0-9]+}}) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2 src1_sel:BYTE_1
++; GCN-NOT: v_mad_i32_i24
++define void @shared_and_single(ptr addrspace(1) %p, i32 %x0, i32 %x1, i32 %y, i32 %c0, i32 %c1) {
++  %vy = bitcast i32 %y to <4 x i8>
++  %y1 = extractelement <4 x i8> %vy, i64 1
++  %ys = sext i8 %y1 to i32
++  %va = bitcast i32 %x0 to <4 x i8>
++  %vb = bitcast i32 %x1 to <4 x i8>
++  %a2 = extractelement <4 x i8> %va, i64 2
++  %b2 = extractelement <4 x i8> %vb, i64 2
++  %as = sext i8 %a2 to i32
++  %bs = sext i8 %b2 to i32
++  %m0 = call i32 @llvm.amdgcn.mul.i24.i32(i32 %as, i32 %ys)
++  %s0 = add nsw i32 %m0, %c0
++  %m1 = call i32 @llvm.amdgcn.mul.i24.i32(i32 %bs, i32 %ys)
++  %s1 = add nsw i32 %m1, %c1
++  %p1 = getelementptr i32, ptr addrspace(1) %p, i64 1
++  store i32 %s0, ptr addrspace(1) %p
++  store i32 %s1, ptr addrspace(1) %p1
++  ret void
++}
++
++declare i32 @llvm.amdgcn.mul.i24.i32(i32, i32)
