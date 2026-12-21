@@ -10,7 +10,6 @@ SRC="$ROOT/projects/rocblas"
 ARCH="${ROCM_ARCH:?ROCM_ARCH is required}"
 . /scripts/lib/build-jobs.sh
 
-sh /patches/rocblas/wgm-miscompute-source.sh "$ROOT"
 sh /patches/rocblas/small-gemm-assembly-miscompute.sh "$SRC"
 sh /patches/rocblas/tensile-gfx803-fp16-nond16.sh "$ROOT"
 

@@ -1,0 +1,244 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841, with 0001-0007): an
+opt-in rule for the GCN scheduler. With -mllvm
+-amdgpu-sched-spill-area-revert=1, when a region spills before and after
+scheduling, the scheduler keeps the schedule that keeps fewer registers above
+the register file over the region, not the one with the lower peak. The
+option is off by default; the default code is upstream's.
+
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT), where it is
+patch 0008. The numbers 0001 to 0010 in this header follow that repository's
+order, which is also the order in which scripts/build/llvm.sh applies the
+patches here: 0001 callee-implicit-kernarg, 0002 gfx8-flat-lds-m0, 0003
+gfx8-dynamic-lds-align, 0004 gfx8-carry-add-sub-clamp, 0005
+gfx8-m0-preserved-across-calls, 0006 gfx8-no-i8-slp-vf, 0007
+sched-remat-revert-spilling-region, 0008 sched-revert-by-summed-excess, 0009
+gfx8-half-cast-cost, 0010 gfx8-mad24-shared-sdwa-extract. Paths under docs/ and
+tools/, and Dockerfile-Ollama, are in that repository. NOT YET RE-VERIFIED ON
+REAL HARDWARE in this repository's image.
+
+Verified on real hardware by spy1134, RX 590 (gfx803), for correctness: the Ollama image
+compiles llama.cpp's device code with the rule on (HIP_DEVICE_FLAGS in
+Dockerfile-Ollama), and every such build passes test-backend-ops against the
+CPU (21004 of 21004 on b12734, 22431 of 22431 on b12973) with KL divergence
+unchanged by the flag (docs/migration/results/a8.md, b9.md, m2.md). Its own
+speed effect could not be separated on the card: builds with and without the
+rule time the same within the noise (a8.md, attention cases within 4% in 43
+of 44), so the gain shown below is compile-level (instruction counts,
+scratch size, register pressure). Library code of the base image is built
+with the rule off and is upstream's code byte for byte.
+
+Generic: the decision is in the GCN scheduler and does not depend on the
+target. gfx803 shows the gain because llama.cpp's flash-attention tile
+kernels run with 128 VGPRs (launch bounds: 256 threads, two waves per SIMD)
+and their main-loop region needs 500 to 700 VGPRs on gfx8, which has no packed
+16-bit instructions. The same source compiled for gfx900 does not reach that
+state (the scheduler's schedule spills less than the input order there), and
+the rule leaves the gfx900 code of these kernels unchanged. Upstream main has
+no change that covers this case as of 2026-12-02 (GCNSchedStrategy.cpp
+history and pull requests).
+
+WHY THE RULE EXISTS
+-------------------
+llama.cpp b12734's flash_attn_tile kernels at head sizes 256 and 512 take
+1.9x as long per call with the ROCm 10.2 compiler as with ROCm 6.4.4's
+(rocprofv3 on an RX 590, Qwen3.8 27B prompt). The 10.2 code spends twice the
+scratch loads and stores per main-loop iteration: for
+flash_attn_tile<256,256,16,2> the loop body has 9,360 instructions, 2,753 of
+them scratch accesses, against 7,389 and 1,271 with 6.4.4. The scratch size
+per lane is alike; the spill code is placed worse.
+
+ROCm 6.4.4's HIP headers wrap every __shfl_*_sync in a mask-check waterfall
+loop whose ballot reads a value laundered through an empty inline asm, so the
+check survives optimization. Each loop splits the attention loop body into
+small blocks, and so into small scheduling regions. ROCm 10.2's compiler folds
+the same check away (the shuffles become llvm.amdgcn.wave.shuffle), which is
+correct, and the whole loop body becomes one region of about 5,000
+instructions whose input order peaks at 710 VGPRs.
+
+The max-occupancy stage schedules that region down to a 588-VGPR peak and
+keeps the result, because GCNRegPressure::less compares peaks. But the input
+order reaches its peak only briefly at the start of the body and falls below
+128 VGPRs halfway through, while the new schedule stays at 450 to 570 VGPRs
+over the whole body (4,657 instructions above the register file instead of
+3,057). The register allocator spills in proportion to that stretch, not to
+the peak: the same kernel compiled with -mllvm -enable-misched=0 has 1,316
+scratch accesses, the default 2,824. Once both orders exceed the register
+file, the peak no longer measures which one spills more in these kernels.
+
+WHY IT IS OFF BY DEFAULT
+------------------------
+In other kernels the summed excess picks the worse order. The rule decides on
+the scheduler's pressure estimate, and where that estimate is above the
+register file but the register allocator fits the default order with little
+or no spilling, the order with the smaller summed excess can spill more.
+Rebuilt with the rule on and off (compile level, gfx803, each library's own
+flags; the code with the rule off is that of the compiler without this patch):
+  Tensile's MT64x1x64 source kernels (fp16 and bf16 inputs with float
+  accumulation, 47 kernels at 256 VGPRs; rocBLAS falls back to them for
+  n = 1 GEMMs without an assembly solution): the main loop of
+  Cijk_Ailk_Bjlk_HHS_BH_..._GSU3 grows from 601 to 855 instructions per
+  iteration, 232 of them v_mov_b32 and 22 scratch accesses, where the default
+  loop has neither; kernel scratch 220 -> 320 bytes per lane.
+  rocSOLVER getf2_npvt_small_kernel<32, double> (fully unrolled, no loop):
+  5,002 -> 8,237 instructions (+65%), scratch 352 -> 624 bytes; over the 131
+  kernels of the double getf2 file, instructions +12.6%, spill and reload
+  operations +41%.
+  ATen reduce_kernel for int argmax/argmin and max/min and double absmax:
+  +3 to 4% instructions, scratch +130 to 150 bytes per lane.
+  LLVM's own tests amdgcn.bitcast.{512,896,960,1024}bit and
+  memintrinsic-unroll: the rule changes spilling functions for gfx6, gfx8,
+  gfx9 and gfx10, by a few percent either way.
+The patch cannot tell these regions from the attention kernels', so the
+default keeps upstream's decision, and a build that gains from the rule
+(llama.cpp's HIP kernels) turns it on for its own compile.
+
+WHAT
+----
+GCNSchedStage::mayCauseSpilling, when the option is on and the region's VGPR
+peak exceeds the register file both before and after scheduling (and the
+existing occupancy conditions hold), sums the VGPRs above the register file
+over the region's instructions for both orders (GCNDownwardRPTracker, the
+region's live-ins) and reports more spilling when the new order's sum is
+larger, less when it is smaller; on a tie the peak comparison decides as
+before. The sum for the order before scheduling is taken when the region is
+set up, only with the option on and only for regions whose peak exceeds the
+register file. Every stage that reverts through mayCauseSpilling (initial,
+unclustered high-RP, clustered low-occupancy, rematerialization, ILP,
+memory-clause) gets the same rule. With the option off (the default) no sum
+is computed and the decision is upstream's.
+
+patches/llvm/check-codegen.sh compiles the IR of
+flash_attn_tile<512,512,1,2> (check-codegen-fattn.ll) with the option
+on and tells the fixed compiler (1,654 scratch loads and stores) from the
+stock one (3,991), and requires the code compiled without the option to equal
+the code compiled with it off.
+
+VERIFICATION (compile level, gfx803, the HIP build's flags, -O3, rule on; this
+patch in an AMDGPU-only LLVM build of the pinned tree with 0006 and 0007,
+whose code for these kernels with the rule off is instruction for instruction
+that of the toolchain with 0001-0007)
+Instructions in the whole kernel / scratch bytes per lane, ROCm 6.4.4
+compiler -> ROCm 10.2 (0001-0007) -> with the rule on (128 VGPRs in all):
+  flash_attn_tile<256,256,16,2>   8,692 / 2336 -> 10,566 / 2248 -> 8,241 / 2396
+  flash_attn_tile<256,256,8,4>    8,681 / 2288 -> 10,526 / 2412 -> 8,198 / 2356
+  flash_attn_tile<256,256,4,8>    8,723 / 2292 -> 10,558 / 2416 -> 8,234 / 2360
+  flash_attn_tile<512,512,1,2>    9,072 / 2904 -> 12,809 / 4216 -> 9,192 / 3016
+  flash_attn_tile<512,512,1,8>    8,267 / 2760 -> 10,917 / 3572 -> 8,479 / 2804
+  flash_attn_tile<512,512,2,2>    8,565 / 2832 -> 10,516 / 3228 -> 8,765 / 2888
+Main loop of <256,256,16,2>, per iteration: 7,389 / 9,360 / 7,054
+instructions, of them scratch accesses 1,271 / 2,753 / 1,279. Not changed by
+the rule: the 512-wide 16- and 32-column kernels (14,965 and 28,264
+instructions against 14,793 and 27,033 with 6.4.4), whose input order spills
+as much as the schedule.
+Of llama.cpp's 9,598 HIP kernels, the first 2,933 were compared with the rule
+on: 15 change, 14 with fewer instructions (7,538 in all), one with 6 more;
+static scratch accesses 51,754 -> 46,919. The rest were not compared.
+gfx900 build of the same source: code unchanged.
+With the rule off, the five LLVM tests above give byte for byte the code of
+the compiler without this patch.
+
+diff --git a/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp b/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp
+index 7f4711b..44053b3 100644
+--- a/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp
++++ b/llvm/lib/Target/AMDGPU/GCNSchedStrategy.cpp
+@@ -73,6 +73,12 @@ static cl::opt<bool>
+                         "Wave Limited (amdgpu-limit-wave-threshold)."),
+                cl::init(false));
+ 
++static cl::opt<bool> SpillAreaRevert(
++    "amdgpu-sched-spill-area-revert", cl::Hidden,
++    cl::desc("Compare VGPR excess summed over a region when both schedules "
++             "exceed the register file"),
++    cl::init(false));
++
+ static cl::opt<bool> GCNTrackers(
+     "amdgpu-use-amdgpu-trackers", cl::Hidden,
+     cl::desc("Use the AMDGPU specific RPTrackers during scheduling"),
+@@ -1076,6 +1082,26 @@ GCNScheduleDAGMILive::getRealRegPressure(unsigned RegionIdx) const {
+   return RPTracker.moveMaxPressure();
+ }
+ 
++uint64_t
++GCNScheduleDAGMILive::getRegionVGPRExcess(unsigned RegionIdx,
++                                          unsigned MaxVGPRs) const {
++  if (Regions[RegionIdx].first == Regions[RegionIdx].second)
++    return 0;
++  const bool UnifiedRF = ST.hasGFX90AInsts();
++  GCNDownwardRPTracker RPTracker(*LIS);
++  if (!RPTracker.reset(*Regions[RegionIdx].first, Regions[RegionIdx].second,
++                       &LiveIns[RegionIdx]))
++    return 0;
++  uint64_t Excess = 0;
++  while (RPTracker.getNext() != Regions[RegionIdx].second &&
++         RPTracker.advance()) {
++    unsigned NumVGPRs = RPTracker.getPressure().getVGPRNum(UnifiedRF);
++    if (NumVGPRs > MaxVGPRs)
++      Excess += NumVGPRs - MaxVGPRs;
++  }
++  return Excess;
++}
++
+ static MachineInstr *getLastMIForRegion(MachineBasicBlock::iterator RegionBegin,
+                                         MachineBasicBlock::iterator RegionEnd) {
+   assert(RegionBegin != RegionEnd && "Region must not be empty");
+@@ -1866,6 +1892,11 @@ bool GCNSchedStage::initGCNRegion() {
+   }
+ 
+   PressureBefore = DAG.Pressure[RegionIdx];
++  VGPRExcessBefore =
++      SpillAreaRevert && PressureBefore.getVGPRNum(ST.hasGFX90AInsts()) >
++                             ST.getMaxNumVGPRs(MF)
++          ? DAG.getRegionVGPRExcess(RegionIdx, ST.getMaxNumVGPRs(MF))
++          : 0;
+ 
+   LLVM_DEBUG(
+       dbgs() << "Pressure before scheduling:\nRegion live-ins:"
+@@ -2269,6 +2300,21 @@ bool MemoryClauseInitialScheduleStage::shouldRevertScheduling(
+ }
+ 
+ bool GCNSchedStage::mayCauseSpilling(unsigned WavesAfter) {
++  if (WavesAfter <= MFI.getMinWavesPerEU() && isRegionWithExcessRP() &&
++      VGPRExcessBefore) {
++    unsigned MaxVGPRs = ST.getMaxNumVGPRs(MF);
++    if (PressureAfter.getVGPRNum(ST.hasGFX90AInsts()) > MaxVGPRs) {
++      uint64_t VGPRExcessAfter = DAG.getRegionVGPRExcess(RegionIdx, MaxVGPRs);
++      LLVM_DEBUG(dbgs() << "VGPR excess summed over the region: before "
++                        << VGPRExcessBefore << ", after " << VGPRExcessAfter
++                        << ".\n");
++      if (VGPRExcessAfter != VGPRExcessBefore) {
++        if (VGPRExcessAfter > VGPRExcessBefore)
++          LLVM_DEBUG(dbgs() << "New pressure will result in more spilling.\n");
++        return VGPRExcessAfter > VGPRExcessBefore;
++      }
++    }
++  }
+   if (WavesAfter <= MFI.getMinWavesPerEU() && isRegionWithExcessRP() &&
+       !PressureAfter.less(MF, PressureBefore)) {
+     LLVM_DEBUG(dbgs() << "New pressure will result in more spilling.\n");
+diff --git a/llvm/lib/Target/AMDGPU/GCNSchedStrategy.h b/llvm/lib/Target/AMDGPU/GCNSchedStrategy.h
+index 2b70d03..ee09ed1 100644
+--- a/llvm/lib/Target/AMDGPU/GCNSchedStrategy.h
++++ b/llvm/lib/Target/AMDGPU/GCNSchedStrategy.h
+@@ -320,6 +320,10 @@ class GCNScheduleDAGMILive final : public ScheduleDAGMILive {
+   // Return current region pressure.
+   GCNRegPressure getRealRegPressure(unsigned RegionIdx) const;
+ 
++  // Return the number of VGPRs above \p MaxVGPRs summed over all instructions
++  // of the region, in its current order.
++  uint64_t getRegionVGPRExcess(unsigned RegionIdx, unsigned MaxVGPRs) const;
++
+   // Compute and cache live-ins and pressure for all regions in block.
+   void computeBlockPressure(unsigned RegionIdx, const MachineBasicBlock *MBB);
+ 
+@@ -369,6 +373,11 @@ protected:
+   // RP after scheduling the current region.
+   GCNRegPressure PressureAfter;
+ 
++  // VGPRs above the register file summed over the region's instructions,
++  // before scheduling the current region; only computed when the region's peak
++  // VGPR pressure exceeds the register file.
++  uint64_t VGPRExcessBefore = 0;
++
+   std::vector<std::unique_ptr<ScheduleDAGMutation>> SavedMutations;
+ 
+   GCNSchedStage(GCNSchedStageID StageID, GCNScheduleDAGMILive &DAG);

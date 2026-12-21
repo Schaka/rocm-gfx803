@@ -78,8 +78,29 @@ if [ "$fatbin_size" -lt 100000 ]; then
 fi
 echo "OK: rocSOLVER at $resolved has a ${fatbin_size}-byte .hip_fatbin."
 
-if ! strings /opt/rocm/lib/libgfx803_sgemm_shim.so | grep -q "f16-map-nm"; then
-    echo "FATAL: the installed SGEMM shim does not carry the fp16 operand-mapping fix." >&2
+resolved="$(readlink -f /opt/rocm/lib/librocsparse.so)"
+if [ -z "$resolved" ] || [ ! -f "$resolved" ]; then
+    echo "FATAL: /opt/rocm/lib/librocsparse.so does not resolve to a real file." >&2
     exit 1
 fi
-echo "OK: the SGEMM shim carries the fp16 mapping fix."
+objcopy -O binary --only-section=.hip_fatbin "$resolved" /tmp/rocsparse_fatbin.bin
+if ! grep -aq "amdgcn-amd-amdhsa--${ROCM_ARCH:?ROCM_ARCH is required}" /tmp/rocsparse_fatbin.bin; then
+    rm -f /tmp/rocsparse_fatbin.bin
+    echo "FATAL: $resolved's .hip_fatbin has no $ROCM_ARCH code object." >&2
+    echo "       The rocsparse image wired into this build does not carry the gfx803 build." >&2
+    exit 1
+fi
+rm -f /tmp/rocsparse_fatbin.bin
+echo "OK: rocSPARSE at $resolved carries $ROCM_ARCH code."
+
+# The code generator and ockl.bc arrive through python-base, but migraphx's
+# whole /opt/rocm lies over it here, so the copy that this image ships is the one
+# that migraphx inherited. Make sure that it is the patched one.
+sh /patches/llvm/check-codegen.sh /opt/rocm/lib/llvm/bin/clang fixed
+sh /patches/llvm/check-comgr.sh /opt/rocm/lib fixed
+
+if ! strings /opt/rocm/lib/libgfx803_sgemm_shim.so | grep -q "GFX803_SGEMM_SHIM_NO_FP16"; then
+    echo "FATAL: the installed SGEMM shim is not the one this tree builds." >&2
+    exit 1
+fi
+echo "OK: the SGEMM shim is the one this tree builds."

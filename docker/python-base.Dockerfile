@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 # check=skip=InvalidDefaultArgInFrom
 #
-# Starting point for every other target: the ROCm base image plus a uv-managed
-# Python 3.12.
+# Starting point for every other target: the ROCm base image with the gfx8
+# patches in its AMDGPU code generator and ockl.bc, plus a uv-managed Python
+# 3.12.
 #
 # Ubuntu 26.04's own python3 is 3.14, and numpy and onnx dependency resolution
 # needs 3.12. Several tools in this build also break outright on 3.14.
@@ -29,3 +30,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
     && uv python install 3.12
+# Every target starts here, so every gfx803 library, PyTorch and vLLM compile
+# their device code with the patched code generator, and the final image ships
+# it for code that hipRTC and MIOpen compile at run time. A bind mount, not a
+# COPY, so the rebuilt files are in the image once.
+RUN --mount=type=bind,from=llvm,target=/tmp/rebuilt-llvm \
+    --mount=type=bind,source=scripts/build/install-llvm.sh,target=/scripts/build/install-llvm.sh \
+    --mount=type=bind,source=patches/llvm,target=/patches/llvm \
+    sh /scripts/build/install-llvm.sh /tmp/rebuilt-llvm

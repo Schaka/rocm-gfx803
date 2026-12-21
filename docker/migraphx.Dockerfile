@@ -18,9 +18,9 @@ COPY --from=rocblas /opt/rocm /opt/rocm
 RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
     /gfx803-line verify /opt/rocm "${GFX803_LINE}"
 
-# Only the library files from miopen and rocsolver, never their whole trees:
-# both of those start from an earlier point in the chain, so copying their
-# /opt/rocm wholesale would revert rocBLAS back to stock.
+# Only the library files from miopen, rocsolver and rocsparse, never their
+# whole trees: each of those starts from an earlier point in the chain, so
+# copying its /opt/rocm wholesale would revert rocBLAS back to stock.
 #
 # The source and destination are /opt/rocm/${ROCM_CORE}/lib, not /opt/rocm/lib,
 # because /opt/rocm/lib is a symlink to /etc/alternatives/rocm-lib and a COPY
@@ -30,6 +30,7 @@ RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
 # follow it.
 COPY --from=miopen /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsolver /opt/rocm/${ROCM_CORE}/lib/librocsolver.so.* /opt/rocm/${ROCM_CORE}/lib/
+COPY --from=rocsparse /opt/rocm/${ROCM_CORE}/lib/librocsparse.so.* /opt/rocm/${ROCM_CORE}/lib/
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake ninja-build build-essential pkg-config ccache \

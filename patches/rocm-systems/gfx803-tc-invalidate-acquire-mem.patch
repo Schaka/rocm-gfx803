@@ -1,461 +1,413 @@
-ROCclr (gfx7/gfx8): on CIK the CP ignores the AQL acquire and
-release fence-scope bits, and nothing else maintains the compute shader's TC
-across a command boundary. One PM4 ACQUIRE_MEM packet
-(TC_ACTION_ENA|TC_WB_ACTION_ENA, whole address range), published in its own AQL
-ring slot, closes the three directions in which that silently corrupts data:
+CLR (ROCclr), gfx7/gfx8: the command processor does not maintain the shader
+caches at a dispatch boundary. A kernel that reads a page which a copy kernel
+refilled a moment earlier can be served the page's previous contents out of
+its CU's vector L1. One AQL ring slot of
+PM4 waits for the dispatches ahead of it to finish (EVENT_WRITE
+CS_PARTIAL_FLUSH) and then invalidates the vector L1 and the scalar cache
+(ACQUIRE_MEM):
 
-  1. Ahead of every kernel dispatch, so a kernel cannot be served stale shader-TC
-     lines (the reader direction).
-  2. Ahead of the barrier that a copy-engine transfer waits on, so a copy engine
-     cannot read memory whose dirty lines are still in the caches (the
-     external-reader direction, same queue).
-  3. Ahead of an event-record barrier, so a copy engine on another queue cannot
-     read memory whose dirty lines are still in the caches (the
-     external-reader direction, foreign queue).
+  1. Ahead of every kernel dispatch, in the same ring reservation as the
+     dispatch packet.
+  2. Inside releaseGpuMemoryFence(), between its barrier and a second barrier.
+  3. Ahead of an event-record barrier.
 
-All three sites are gated on `dev().isa().versionMajor() <= 8` and on the new
-`CLR_GFX8_TC_INVALIDATE` flag, which is on by default, so one binary can be
-measured both ways. Site 3 has its own flag, `CLR_GFX8_TC_RECORD_FENCE`.
+A HIP graph instantiated for such a device replays through CLR's per-command
+path, so its kernel nodes get the slot of site 1 like any other dispatch.
 
-REASON 1: THE READER DIRECTION
-------------------------------
-The repro is torch on gfx803: `y = torch.bmm(a,b); z.copy_(y)` in a loop over a
-caching allocator that recycles about five virtual addresses. The first read of
-the GEMM output returns the bytes that lived at that address before the GEMM ran,
-in scattered aligned chunks. A second read of the same tensor is correct. A
-GPU-to-GPU copy at the wrong moment freezes the stale bytes into the destination
-permanently. What the fault is, and what it is not (all measured on the card,
-with the mechanisms themselves instrumented):
+All three sites and the graph routing are gated on `dev().isa().versionMajor()
+<= 8` and on the new `CLR_GFX8_TC_INVALIDATE` flag (default on), so one binary
+measures both ways. Site 3 has its own flag, `CLR_GFX8_TC_RECORD_FENCE`.
 
-  * The new data is provably in VRAM while the reader is wrong. Walking the
-    process's own 4-level page tables from the driver and reading the resulting
-    physical page directly (debug-kernel `gfx803_ptwalk`/`gfx803_readphys`) shows
-    the correct GEMM result about 30 ms after the copy that read something else.
-  * It is not a write-completion race. 20 ms and 500 ms of idle before the read
-    change nothing. `AMD_SERIALIZE_KERNEL=3` changes nothing.
-  * It is not the GPUVM TLB. An explicit all-VMID `VM_INVALIDATE_REQUEST`
-    (debugfs knob, ack-polled) leaves the bug at its baseline rate: 8/60 against
-    a 7/60 control.
-  * It is not fence scope. `AMD_OPT_FLUSH=0` (SYSTEM-scope acquire and release on
-    every dispatch) does not help. That is the direct evidence that this ISA's CP
-    does not act on the scope bits at all.
-  * It is a read cache. Reading an unrelated 1 MB or 64 MB buffer between the
-    writer and the reader makes the fault vanish (0/30, twice). 256 KB is not
-    enough. Reading the tensor itself before the copy makes it worse (27/30
-    against 16/30), because the read re-populates the stale lines.
-  * A plain extra kernel launch plus sync between writer and reader makes it
-    worse, not better (20-24/40). So more traffic is not the cure.
+This form of the fix comes from https://github.com/spy1134/rocm-gfx803 (MIT):
+the wait ahead of the invalidate, the scalar cache, the single ring
+reservation at the dispatch site, and the graph routing are spy1134's work.
 
-What does fix it, twice at 0/40 with interleaved controls reproducing at 5/40 and
-3/40, is `hipModuleLoadData()`. The only cache-related side effect of that call is
-ROCr's `GpuAgent::InvalidateCodeCaches()` (amd_gpu_agent.cpp), which for
-`GetMajorVersion() < 10` emits ACQUIRE_MEM with
-TC_ACTION_ENA|TC_WB_ACTION_ENA: "invalidate the shader TC and write it back".
-Nothing else in the ROCm data path ever emits it. Dispatch-to-dispatch coherence
-is expressed only through the AQL SCACQUIRE and SCRELEASE scope bits, and
-`rocvirtual.cpp`'s own comment claims an AGENT acquire "invalidates I, K and L1".
-This card's CP and microcode (0x2da) do not act on that for the TC. gfx9 and
-newer get an explicit GL1/GL2 invalidate from the CP, which is why the same stack
-is clean there.
+Verified on real hardware by spy1134 in that repository, against the same
+rocm-systems commit: RX 590 (gfx803, MEC firmware 730), 2026-11-30, its ROCm
+10.2 image (phase A2, its docs/migration/results/a2.md), one binary with the
+flag toggled (its tools/gate/runtime and tools/tc-staleness):
+  * loadpaths.hip, 1,000 trials per cell: 0 stale in every cell; with
+    CLR_GFX8_TC_INVALIDATE=0 buffer loads with descriptor bit 27 clear 999,
+    scalar buffer loads with bit 27 clear 989 (the same shape as on 6.4.4).
+  * splitk.hip (split-K style atomic accumulation, reader on every CU,
+    300 iterations): 0 of 5,529,600 elements wrong; with the flag off all wrong.
+  * tcgraph.hip, 1,000 steps: direct launches and graph replays 0 stale; with
+    the flag off 999 and 1,000. Without the graph routing (the same patch minus
+    the hip_graph.cpp hunk, built into its own image) replays read stale data in 999 of
+    1,000 steps with the flag on, and 0 with DEBUG_HIP_GRAPH_CLASSIC_PATH=1.
+  * tccross.hip, 500 trials per size: a kernel reader on another stream after
+    an event, 4 KiB, 0 stale (494 with the flag off); host copies of 4 KiB to
+    1 MiB, same stream and across streams, 0 with the flag on and off.
+With the gfx803 math libraries built on top (its docs/migration/results/a4.md):
+probe_rocblas.py passes 511 of 511 cases; with CLR_GFX8_TC_INVALIDATE=0 it
+stops at its first wrong case (61, sscal n=3). The batched eigh loops give 0
+bad calls with the fix and 300 of 300 bad (NaN) without it. The slot's speed
+cost was not measured on 10.2.
 
-Because ROCm relies on the scope bits alone, the corruption is invisible to a
-workload that never re-reads a VA that a kernel already cached. That is why raw
-`hipMalloc`/`hipFree` C++ replicas of the identical kernel sequence stay clean
-while torch, whose allocator hands the same handful of VAs back every iteration,
-hits it constantly. It is a ROCm defect and not a torch defect. Any consumer that
-recycles addresses is exposed: MIGraphX, ONNX Runtime, vLLM, or plain HIP with a
-pool allocator.
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. To verify,
+run `tools/imgvalidate.sh <image>` on the card with an image built from this
+chain. It runs ms3.py, ms4.py, multistream2.py, conbrace3.py, xprobe2.py,
+pinnedhost.py and graphprobe.py, plus an ms3.py control with
+CLR_GFX8_TC_RECORD_FENCE=0 that must reproduce stale copies. Also run the
+reader direction, `tools/tc-staleness/probe.py --trials 40`, once with
+CLR_GFX8_TC_INVALIDATE=0 (it must show stale reads) and once with the default
+(it must be clean), and the torch op suite
+(tools/correctness-suite/torch_op_suite.py).
 
-REASON 2: THE EXTERNAL-READER DIRECTION
----------------------------------------
-With site (1) alone, `tools/correctness-suite/torch_op_suite.py` fails 3 to 5
-`conv2d [torch.float32]` cases (fan-in 1152, 2880, and 5760) with 1.2 to 2.5
-absolute error. It is not a convolution accuracy problem. The
-convolution is correct, and only the host copy of it is wrong.
-`tools/tc-staleness/conbrace3.py` reduces the suite to one conv per shape with an
-immediate host read against a CPU fp64 reference, and classifies each anomaly by
-site: device-side inputs, error recomputed on the GPU, and error after the host
-copy. Out of 240 checks it gives 90 anomalies, all of one kind:
+WHY
+---
+ROCm expresses cross-dispatch coherence only through the AQL packet header's
+SCACQUIRE and SCRELEASE fence scopes. rocvirtual.cpp states the contract it
+relies on: an agent-scope acquire "invalidates I, K and L1", a system-scope
+release "invalidates L1, L2 and flushes L2". The compiler relies on the same
+contract: the LLVM AMDGPU memory model for GFX6-GFX9 emits no cache
+maintenance at kernel entry because "the scalar and vector caches are
+invalidated between kernel dispatches by CP" (AMDGPUUsage.rst, "Memory Model
+GFX6-GFX9"). That contract is implemented in MEC firmware, and on gfx803 with
+MEC firmware 730 it is not honoured for the data caches. Nothing in CLR 10.2
+emits TCL1_ACTION_ENA; the only ACQUIRE_MEM on the data path is ROCr's
+code-cache invalidate when a code object loads
+(GpuAgent::InvalidateCodeCaches).
 
-    STATS {'anom': 90, 'bad_input': 0, 'bad_gpu': 0, 'copy_only': 90}
+The failure needs a recycled address and a load path that the L1 serves. The
+chain that recycles the address is entirely in user space and entirely
+kernel-written:
 
-So the inputs on the device are intact, and the convolution output in GPU memory
-is correct to 1e-4 when checked on the GPU, while the host copy of that same
-buffer is wrong. The differing elements sit in scattered blocks of 64 floats,
-which is exactly one cache line. A kernel that reads the buffer gets the right
-answer, because the slot from (1) precedes it. SDMA reading it gets the pre-write
-answer, because a copy engine reads DRAM and never looks at the shader TC.
-Corroborating measurements, on the same shapes in the same process:
+  * hipFree waits for every stream on the device before it releases the buffer
+    (hip_memory.cpp ihipFree), so no kernel is in flight when the address comes
+    back. This is not a free-before-completion race.
+  * ROCr sub-allocates ordinary VRAM below 2 MiB from a fragment heap
+    (KfdDriver::AllocateMemory, simple_heap.h, best fit). A freed 4 KiB page
+    goes back on the free list and the next allocation of the same size gets the
+    same virtual and physical page. No ioctl, no unmap, no TLB flush, no VRAM
+    clear is involved.
+  * Copies of 16 KiB or less go through CLR's shader copy path
+    (GPU_FORCE_BLIT_COPY_SIZE=16), and ROCr 10.2 has no SDMA engine for gfx8
+    at all (GpuAgent::CreateBlitSdma has no gfx8 case), so the new data reaches
+    the page through L2, where every CU sees it; only a CU whose L1 still holds
+    the page's old lines sees the old bytes.
 
-  * It does not depend on this patch's first site: 120 of 320 anomalies with (1)'s
-    knob on, and the same 120 with it off.
-  * It is deterministic and not a race: the anomaly count and pattern repeat.
-  * `GPU_FORCE_BLIT_COPY_SIZE=100000` gives 0/240. That flag sets
-    `dev().settings().sdmaCopyThreshold_`, and the deciding branch is
-    `useShaderCopyPath` in `rocblit.cpp`: above the threshold a pageable D2H goes
-    through `DmaBlitManager::readBuffer` and SDMA, below it through a kernel copy,
-    which is a dispatch and so gets (1)'s slot.
-  * `GPU_BLIT_ENGINE_TYPE=3` does nothing, because that flag does not select
-    between those two paths for a pageable host destination.
+Buffer loads through a descriptor with word3 bit 27 clear (Tensile, MIOpen)
+and scalar buffer loads are served from the stale lines; flat loads are not.
+tools/tc-staleness/loadpaths.hip shows this per load path. On ROCm 6.4.4 with
+this fix switched off it counts about 995 of 1,000 trials stale for vector
+buffer loads and 989 of 1,000 for scalar buffer loads, and rocBLAS fails
+deterministically at the same call (rocblas_sgemm_strided_batched m=n=k=8
+batch 4, relative error 0.94) and passes when hipFree is a no-op.
 
-The fix is the same slot, submitted where the runtime already commits to making a
-ring's results readable by someone else: `VirtualGPU::releaseGpuMemoryFence()`,
-which is what `DmaBlitManager::hsaCopyStagedOrPinned()` calls immediately before it
-hands a transfer to SDMA. It goes after that function's own barrier, and a second
-barrier follows it. Both halves of that order are load-bearing, and the code
-comment at the call site states why. Measured with one binary and the knob
-toggled: 0/240 on, 90/240 off, and the op suite goes from 197-199/202 to 202/202.
+The invalidate has to run after the previous dispatch has finished, and a bare
+ACQUIRE_MEM in the slot does not: the CP runs the slot while the kernel ahead of
+it is still executing, and ACQUIRE_MEM itself waits for no prior work. Lines
+that the previous kernel's last workgroups load after the invalidate then
+survive into the next kernel. Tensile's split-K GEMMs with atomic accumulation
+hit this every time the host is ahead of the GPU: each workgroup loads its C
+tile with buffer_load_dword through a descriptor with bit 27 clear and adds
+into it with a buffer_atomic_cmpswap loop while its split-K partners on other
+CUs add to the same elements at L2, so a kernel that reads C right after the
+GEMM gets partial sums out of L1. rocSOLVER's divide-and-conquer eigensolver
+(stedc, under syevd and torch.linalg.eigh) merges with exactly such a GEMM
+followed by a reader; with the bare ACQUIRE_MEM, batched fp32 eigh at
+n=31/33/34 returned wrong eigenvectors in a quarter to three quarters of calls
+on 6.4.4. CS_PARTIAL_FLUSH ahead of the ACQUIRE_MEM makes the CP wait for every
+earlier dispatch on the queue. The kernel packet behind the slot waits for the
+same thing through its barrier bit, so in an in-order stream the wait only
+moves earlier.
 
-REASON 3: THE CROSS-QUEUE HANDOFF
----------------------------------
-With sites (1) and (2) only, `tools/tc-staleness/multistream2.py`, a producer
-conv on a `torch.cuda.Stream` side stream, an event record, `wait_event` on the
-default stream, then a host copy of the side stream's result, returns stale bytes
-on roughly 1 copy in 50. `tools/tc-staleness/ms3.py` is the same shape with each
-anomaly classified, and it says where the loss is: the first host copy is wrong, a *kernel* clone taken immediately afterwards is
-right, and a second host copy after a sync is right too. So nothing is destroyed;
-the copy engine read DRAM before the producer's dirty lines reached it.
+The CP_COHER_CNTL word requests TCL1_ACTION_ENA (the vector L1) and
+SH_KCACHE_ACTION_ENA (the scalar cache): 0x08400000. Measured on 6.4.4 with a
+run-time override of the word: the vector L1 alone cures the rocBLAS probe, and
+so do the L1 and scalar-cache pair and the L2 pair (TC_ACTION_ENA with
+TC_WB_ACTION_ENA); the L2 invalidate without the writeback does not. Decode
+speed on a 7B Q4_K model: L1 only -1.7% to -2.8%, L1 plus scalar cache -2.3%,
+the L2 pair -2.7%, the full amdgpu set -7.3%. The instruction cache is left out
+because ROCr invalidates it when a code object loads, and the L2 pair because
+shader copies write through L2.
 
-The writeback has to come from the producer's queue. Three placements on the
-consumer's side leave the fault in place, each measured on one binary with knobs:
-
-  * Attaching the producer's completion signal to the barrier in front of the (2)
-    writeback, on the consumer's ring, in one place or in both: 11/960 with the
-    attach, 11/960 without. The barrier's `dep_signal` is honoured by the CIK
-    queue's AQL packet processor, and the CP does not consult that when it pulls a
-    raw PM4 packet out of the same ring.
-  * A CP-side `PM4 WAIT_REG_MEM` (the packet the kernel driver itself uses for
-    pipeline sync on this IP, `sid.h` 0x3C, 7 dwords, MEM_SPACE bit 4, poll
-    interval in its own dword, encoding taken from
-    `gfx_v8_0_ring_emit_pipeline_sync`) in front of the writeback: it does not
-    execute in an AQL ring. It stalls the queue for every comparison value tested,
-    including the one that means "do not wait", and the stall is real (the debug
-    kernel logs `Resetting wave fronts (cpsch)`). ROCr emits this packet only on
-    its legacy PM4 ring.
-  * Routing the cross-stream copy through the shader instead of the copy engine:
-    13/960, no better than the control, because the redirected blit is not the
-    exposed transfer. It would also cost the copy bandwidth of every such
-    transfer.
-
-What does close it is the producer-side flush, which is the place the caches can
-actually be pushed from: `VirtualGPU::submitMarker()`, on the queue that is about
-to be waited on, when the marker is an event record (`vcmd.coalesceEvent() != 0`),
-which is the same test the marker's own coalescing logic uses.
-
-What is impossible at that spot is an extra *barrier*, because a
-barrier takes a tracked completion signal and the marker path's own signal
-bookkeeping (`ShouldCoalesceMarker`, `last_barrier_hw_event_`) then ends up holding
-a recycled `ProfilingSignal`: the process dies of `malloc(): smallbin double linked
-list corrupted` within a few hundred markers, both through
-`releaseGpuMemoryFence(kSkipCpuWait)` and through a hand-built
-barrier/slot/barrier. The raw slot taken alone publishes no signal and touches no
-signal tracker, and it is safe here for the same reason it is safe at the other two
-sites.
-
-Measured on the card with one binary and `CLR_GFX8_TC_RECORD_FENCE` toggled:
-`ms3.py` 0/2000 with the site on, 21/960 with it off; `multistream2.py` 0/1600;
-`ms4.py` (same shape, but the consumer copies into pinned host memory, and a second
-arm where two producer streams fan into one consumer) 0/2400 on, with its control
-reproducing; `xprobe2.py` (cross-queue kernel reader) 0/40; `pinnedhost.py` 0/60;
-`conbrace3.py` (the same-stream case of (2)) 0/800. Cost: one 64-byte ring slot per
-event record, on gfx7 and gfx8 only, and no change to any copy path's engine, so
-D2H and H2D keep the copy engine. Measured bandwidth is unchanged inside noise
-(D2H pinned 2.07 to 2.03 GiB/s, H2D pinned 4.83 to 4.76 GiB/s).
+What changed against the 6.4.4 form of this fix: CLR 10.2 takes ring slots with
+ReserveAqlSlots(n) (a compare-and-swap on the write index that waits until the
+ring has room) and closes a submission with CompleteAqlSubmission(), which
+records the stream's last slot for the stream-ordering barrier optimisation
+(OptimizeStreamOrderingBarrier, DEBUG_CLR_AQL_BARRIER_OPT, on by default).
+Several HIP streams can share one hardware queue. The dispatch site therefore
+reserves the slot and the dispatch packet together, so no packet of another
+stream lands between the invalidate and the kernel it protects. The slot's
+first dword reads, as an AQL header, as a vendor packet without the barrier
+bit, so it records nothing in the shared barrier state.
 
 WHAT
 ----
-`rocclr/utils/flags.hpp`: new `CLR_GFX8_TC_INVALIDATE` and
-`CLR_GFX8_TC_RECORD_FENCE` (both default on), so the behavior can be measured both
-ways without a rebuild.
+`projects/clr/rocclr/utils/flags.hpp`: `CLR_GFX8_TC_INVALIDATE` and
+`CLR_GFX8_TC_RECORD_FENCE` (both default on).
 
-`rocclr/device/rocm/rocvirtual.{hpp,cpp}`: `VirtualGPU::insertTcFence()` reserves
-one 64-byte AQL slot and fills it with ACQUIRE_MEM (full address range,
-TC_ACTION_ENA|TC_WB_ACTION_ENA), a NOP, and the trailing RELEASE_MEM whose
-EVENT_INDEX(AQL) retires the slot. That is the PM4-inside-an-AQL-slot protocol
-that ROCr's gfx8 `ExecutePM4()` already uses, with the payload inlined instead of
-fetched through an indirect buffer. dword 0 is stored last with release semantics,
-so the CP never sees a half-built packet, and the packet that follows rings the
-doorbell at a higher ring index, which covers this slot too. The slot publishes no
-completion signal of its own.
+`projects/clr/rocclr/device/rocm/rocvirtual.{hpp,cpp}`:
+`VirtualGPU::writeTcFenceSlot(index)` fills one 64-byte ring slot with
+EVENT_WRITE CS_PARTIAL_FLUSH (EVENT_INDEX 4), ACQUIRE_MEM (whole address range,
+poll interval 0xA), and the trailing RELEASE_MEM whose EVENT_INDEX(AQL) retires
+the slot (2 + 7 + 7 dwords). This is the PM4-inside-an-AQL-slot protocol that
+ROCr's gfx8 `AqlQueue::ExecutePM4()` uses, with the payload inline instead of
+in an indirect buffer. Dwords 1 to 15 are written first, then a store fence,
+then dword 0 with release semantics, so the CP never sees a half-written slot.
+The slot rings no doorbell: the packet written next has a higher ring index and
+its doorbell commits this slot too. ACQUIRE_MEM stalls the CP until the cache
+action is complete, so the next packet cannot launch ahead of it.
+`needsTcFence()` is the gate; `insertTcFence()` reserves one slot, closes the
+reservation and writes the slot. Three call sites:
 
-The slot takes its ring index from `ReserveAqlSlots()`, which claims the slot only
-once the ring has room for it, and is closed with `CompleteAqlSubmission()`, like
-every other packet the stream submits. HIP streams
-that share one hardware queue drop a requested barrier bit
-(`OptimizeStreamOrderingBarrier()`, on by default through `DEBUG_CLR_AQL_BARRIER_OPT`)
-when a barrier packet already sits after the stream's latest packet. If the slot
-were not that latest packet, a foreign barrier between the stream's previous packet
-and the slot would let the dispatch behind the slot drop its barrier bit and launch
-before the cache action retires. As the latest packet, the slot keeps the barrier bit
-on the next packet, unless a foreign barrier sits after the slot itself, and that
-barrier waits for the slot to retire. The slot header has no barrier bit, so it
-records nothing in the shared barrier state. Three call sites:
+  * `dispatchGenericAqlPacket()`, for `hsa_kernel_dispatch_packet_t` and
+    `hsa_amd_ext_kernel_dispatch_packet_t`: one reservation of two slots, the
+    cache slot first and the dispatch packet behind it; the barrier
+    optimisation and the stream's last slot refer to the dispatch packet.
+  * `releaseGpuMemoryFence()`, between its barrier and a second barrier, both
+    only when the fence applies. The slot must follow the first barrier, which
+    carries the dependency signals of producers on other queues, and a barrier
+    must follow the slot, because the next copy waits on the queue's current
+    completion signal and that has to retire after the slot.
+  * `submitMarker()`, ahead of the releasing barrier of an event record. The
+    raw slot only: no barrier, no completion signal, so it takes no part in the
+    marker's signal bookkeeping (`ShouldCoalesceMarker`,
+    `last_barrier_hw_event_`). A coalesced record returns before this point and
+    gets no slot, as it dispatches no barrier either.
 
-  * `dispatchGenericAqlPacket()`, for the kernel-dispatch packet types only.
-  * `releaseGpuMemoryFence()`, between its barrier and a second barrier, which
-    covers every non-shader reader of GPU memory, because both
-    `DmaBlitManager::readBuffer` and `writeBuffer` fence there before SDMA. The
-    `kHasPendingDispatch` state flag is cleared after the second barrier.
-  * `submitMarker()`, when the marker is an event record
-    (`vcmd.coalesceEvent() != 0`), which is the point where this queue's results
-    become readable by whoever waits on that event. It is the raw slot only: no
-    barrier, no completion signal, so it takes no part in the marker's own signal
-    bookkeeping.
+`projects/clr/hipamd/src/hip_graph.cpp`: `ihipGraphInstantiate()` builds a
+`GraphExecClassic` instead of a `GraphExecSegmented` when the graph's device
+is gfx7/gfx8 and `CLR_GFX8_TC_INVALIDATE` is on. The segmented executor
+captures the nodes' AQL packets once and replays them by copying them into the
+ring in bulk (`VirtualGPU::dispatchAqlPacketBatchFlat`), which never goes
+through `dispatchGenericAqlPacket()`, so replayed kernel nodes carry no slot: a
+graph of a one-CU writer and a reader over every CU reads the previous replay's
+values on nearly every replay. A slot cannot simply be added to the bulk path:
+the captured buffer is one packet per node, packet 0's header has its fence
+scopes rewritten at submission, each header is classified for signals,
+profiling and the metadata ring, and disabled nodes are filtered out of it.
+The classic executor enqueues every node as a command (the path Windows and
+`DEBUG_HIP_GRAPH_CLASSIC_PATH=1` use), so every kernel node is dispatched
+through `dispatchGenericAqlPacket()` and gets the slot. The cost is the bulk
+path's lower launch overhead, on gfx7/gfx8 only.
 
-OPEN: the HIP graph replay path
-(`VirtualGPU::dispatchAqlPacketBatchFlat`) copies captured packets into the ring in
-bulk and is not covered, so those dispatches carry no ACQUIRE_MEM. A graph that
-reads a VA recycled inside its own replay is exposed in principle. Measured: a
-torch `CUDAGraph` capture of exactly the poisoned sequence (bmm x2 + bmm(a,b) +
-`z.copy_(y)`, 40 replays, destination read after each) came out 0/40 poisoned with
-the knob off as well as on, so the hole is unproven rather than known broken.
-Covering it needs the slot inserted per dispatch inside the batch assembly, which
-touches signal attachment and metadata indexing.
+COST: one 64-byte ring slot plus a full-range vector L1 and scalar cache
+invalidate per dispatch, on gfx7 and gfx8 only. Measured on 6.4.4: decode on a
+7B Q4_K model 2.3% to 2.7%; generation 1.6% slower on Qwen3 8B and 3.3% slower
+on Qwen3.6 35B-A3B with hot experts (about 1,000 dispatches per token) from the
+CS_PARTIAL_FLUSH alone. A kernel launched with hipExtAnyOrderLaunch (barrier bit
+clear) no longer overlaps the kernel ahead of it on gfx7/gfx8.
 
-COST: one extra 64-byte ring slot plus a full-range TC invalidate per dispatch, on
-gfx7 and gfx8 only, which halves the ring depth available to dispatches. With
-aql-ring-queue-full-workaround.patch the compute queue holds 16384 packets.
-`ReserveAqlSlots()` claims a slot only once the ring has room, so a full ring
-stalls the submitter and never overwrites a slot the CP has not consumed. (2) adds
-barrier, slot, and barrier per pre-copy fence. A fence happens per host-visible
-transfer and per device sync, not per kernel. (3) adds one slot per event record
-and nothing at all to a copy path's choice of engine, so D2H and H2D keep SDMA. Measured on the card: D2H +2.7%,
-H2D +1.5%, one-element sync 3.6 to 4.2 us, and compute unchanged (fp16 2048^3 GEMM
-+0.04%, conv and GPU-to-GPU clone unchanged).
+Applies to: rocm-systems release/therock-10.2 (commit
+43fa692e568e65a1fb84f2d1c74415b042839f10), on top of the chain in
+scripts/build/rocr-clr.sh up to aql-ring-queue-full-workaround. It touches the
+same file as d2h-staged-copy, d2h-null-dsthost and pinned-release-system-scope,
+but other functions. Apply with gfx803-tc-invalidate-acquire-mem.sh.
 
-Applies to: rocm-systems release/therock-10.2, commit
-43fa692e568e65a1fb84f2d1c74415b042839f10, on top of the chain up to
-aql-ring-queue-full-workaround. It touches the same file as
-d2h-staged-copy, d2h-null-dsthost, and pinned-release-system-scope, but different
-functions. Apply with
-patches/rocm-systems/gfx803-tc-invalidate-acquire-mem.sh.
-
-VERIFIED ON REAL HARDWARE (gfx803 RX 470, 2026-09-05) on ROCm 10.0
-------------------------------------------------------------------
-Reader direction, one binary with the knob toggled: the bmm and copy probe 15/40
-to 0/40 (also 25/40 to 0/40 and 22/40 to 0/40). A 527-check soak across bmm,
-conv+silu+groupnorm, linear+layernorm+softmax, `scaled_dot_product_attention`,
-reductions, and gather/scatter went from 91 failures to 0, and repeated clean over
-five seeds (2635 checks). A 60-step Adam training loop went from
-not-reproducible-with-itself (53/60 gradient frozen-copy mismatches, 47/60 steps
-with the wrong loss against CPU) to bit-identical with the CPU loss trajectory.
-`ghost2.py` gives 0/40. External-reader direction: the conv probe went 90/240 to
-0/240.
-Cross-queue direction, one binary with `CLR_GFX8_TC_RECORD_FENCE` toggled:
-`ms3.py` 0 anomalies in 2000 checks on, 21 in 960 off; `multistream2.py` 0/1600;
-`ms4.py` (pinned destination, and two producers fanning into one consumer) 0/2400.
-Same binary, other probes: `xprobe2.py` 0/40, `pinnedhost.py` 0/60, `conbrace3.py`
-0/800. Copy bandwidth unchanged inside noise (D2H pinned 2.07 to 2.03 GiB/s, H2D
-pinned 4.83 to 4.76 GiB/s), because no copy is moved off the copy engine.
-Torch op suite on the box stack: 202/202 PASS, 0 BAD, 0 NONFINITE, both with a
-hand-built library and with `libamdhip64` taken from the image this chain produces.
-Inside that image the suite reports 118 PASS, 0 BAD, 0 NONFINITE and 84 ERRORs that
-are all `/ INDUCTOR`: that image has no Triton, so inductor cannot compile, which
-is a content question about the image and not a wrong answer. sd1.5
-txt2img x6 with no GPU resets, and dmesg clean of resets and VM faults
-throughout. `tools/tc-staleness/README.md` holds the harnesses and the expected
-numbers.
-
-Not measured, and open: HIP graph replay (see OPEN above).
-
-VERIFIED ON REAL HARDWARE (gfx803 RX 470, 2026-10-06) on ROCm 10.1 (rocm-systems
-release/therock-10.1, commit 7da43026e4f2ef7600433c38c820732f7a205d22), with
-`tools/imgvalidate.sh`: `ms3.py` 0 anomalies in 480 checks with the
-event-record site on and 2 in 480 with it off, `ms4.py` 0 in 960,
-`multistream2.py` 0 in 480, `conbrace3.py` 0, `xprobe2.py` 0 in 60,
-`pinnedhost.py` 0 in 60, `graphprobe.py` 0 in 120, and the torch op suite 202
-of 202. The bmm and copy probe of the reader direction did not run on that
-commit.
-
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. To verify, run
-`tools/imgvalidate.sh <image>` on the card with an image built from the commit
-above. It runs `ms3.py`, `ms4.py`, `multistream2.py`, `conbrace3.py`, `xprobe2.py`,
-`pinnedhost.py` and `graphprobe.py`, plus an `ms3.py` control with
-`CLR_GFX8_TC_RECORD_FENCE=0` that must reproduce stale copies. Also run the reader
-direction, `tools/tc-staleness/probe.py --trials 40`, once with
-`CLR_GFX8_TC_INVALIDATE=0` (must show stale reads) and once with the default (must
-be clean), and the torch op suite (`tools/correctness-suite/torch_op_suite.py`,
-202 of 202 expected).
-
+diff --git a/projects/clr/hipamd/src/hip_graph.cpp b/projects/clr/hipamd/src/hip_graph.cpp
+index 1ef81f8..866d4dd 100644
+--- a/projects/clr/hipamd/src/hip_graph.cpp
++++ b/projects/clr/hipamd/src/hip_graph.cpp
+@@ -1671,10 +1671,18 @@ hipError_t ihipGraphInstantiate(hip::GraphExecBase** pGraphExec, hip::Graph* gra
+     }
+   }
+ 
++  // gfx7/gfx8 with CLR_GFX8_TC_INVALIDATE on: the segmented path replays the captured packets
++  // into the ring in bulk (VirtualGPU::dispatchAqlPacketBatchFlat), so its kernels miss the
++  // cache-maintenance slot that every other dispatch on these ASICs gets, and a kernel node reads
++  // lines an earlier node left stale in the vector L1. The classic path enqueues each node as a
++  // command, and every kernel dispatch then carries the slot.
++  const amd::Isa& isa = graph->Device()->devices()[0]->isa();
++  const bool gfx8_tc_fence = CLR_GFX8_TC_INVALIDATE && isa.versionMajor() <= 8;
++
+   // PAL/Windows: classic topological path — no segment scheduling, no AQL capture.
+   // DEBUG_HIP_GRAPH_CLASSIC_PATH=1 forces this path on Linux for testing without
+   // enabling the full PAL backend.
+-  if (GPU_ENABLE_PAL != 0 || DEBUG_HIP_GRAPH_CLASSIC_PATH) {
++  if (GPU_ENABLE_PAL != 0 || DEBUG_HIP_GRAPH_CLASSIC_PATH || gfx8_tc_fence) {
+     // hipGraphInstantiateFlagUseNodePriority is a scheduling hint; CUDA never
+     // fails instantiation for it, so accept and ignore it here too.
+     auto* classicExec = new hip::GraphExecClassic(flags);
 diff --git a/projects/clr/rocclr/device/rocm/rocvirtual.cpp b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
-index 4d154037d6..111b911202 100644
+index f8bedbf..a95c095 100644
 --- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
-@@ -1537,6 +1537,81 @@ void VirtualGPU::CompleteAqlSubmission(const AqlSlotReservation& reservation) {
+@@ -1537,6 +1537,82 @@ void VirtualGPU::CompleteAqlSubmission(const AqlSlotReservation& reservation) {
    last_aql_packet_slot_ = reservation.start_slot + reservation.packet_count - 1;
  }
  
 +// ================================================================================================
-+// gfx7/gfx8 only: publish a PM4 ACQUIRE_MEM (TC invalidate + TC writeback) in its own AQL ring
-+// slot immediately ahead of a client kernel dispatch.
-+//
-+// On CIK the shader TC is not dropped at a dispatch boundary, and the AQL
-+// SCACQUIRE/SCRELEASE scope bits do not drop it either: a kernel reading a VA
-+// whose contents an earlier kernel overwrote can be served the pre-overwrite
-+// bytes even though the new data is provably already in VRAM (measured on
-+// gfx803 by walking the process page tables and reading the physical page from
-+// the driver while the reader still saw the old bytes). ROCm expresses
-+// cross-dispatch coherence only through those scope bits, so every consumer
-+// that recycles a VA -- a caching allocator above all -- can read stale data.
-+// ACQUIRE_MEM with TC_ACTION_ENA|TC_WB_ACTION_ENA is the only packet on this
-+// ISA that clears the condition, and ROCr already emits exactly that shape when
-+// it loads a code object (GpuAgent::InvalidateCodeCaches).
-+//
-+// The same slot serves both directions of the problem, because the packet does
-+// both: TC_ACTION_ENA drops read lines that a previous kernel left behind, and
-+// TC_WB_ACTION_ENA pushes this kernel's dirty lines out. A copy engine (or the
-+// host, through a staging buffer the copy engine filled) reads physical memory
-+// and never looks at the shader TC, so it needs the writeback half: without it
-+// an SDMA read of a buffer that a compute kernel just wrote copies the
-+// pre-write bytes -- a correct result on the GPU, garbage in the host copy.
-+//
-+// Slot layout mirrors ROCr's gfx8 ExecutePM4 protocol: raw PM4 inside a 64-byte
-+// AQL slot, terminated by a RELEASE_MEM whose EVENT_INDEX(AQL) retires the
-+// slot, with dword 0 written last so the CP never sees a half-built packet.
-+// No doorbell of its own: the caller must submit something after it (a dispatch,
-+// or the barrier packet releaseGpuMemoryFence() emits) which rings the doorbell
-+// at a higher ring index and so commits this slot too.
-+//
-+// The slot is reserved and completed like any other packet, so that it becomes this stream's
-+// latest packet for OptimizeStreamOrderingBarrier(). The packet after it then keeps its barrier
-+// bit unless another barrier already sits behind this slot, and either way it cannot launch
-+// before the cache action has retired. The slot's own header carries no barrier bit, so it has
-+// nothing to record in the shared barrier state.
-+bool VirtualGPU::insertTcFence() {
-+  if (!CLR_GFX8_TC_INVALIDATE || dev().isa().versionMajor() > 8) return true;
++// The LLVM memory model for GFX6-GFX9, and this file's packet headers, rely on the packet processor
++// to invalidate the per-CU vector L1 and the scalar cache at the start of every dispatch whose
++// acquire scope is agent or wider. On gfx8 (MEC firmware 730) the CP does not do that: a kernel
++// that reads a page a copy kernel has just refilled through L2 is served the page's previous
++// contents out of its CU's L1 whenever that CU read the page before, and ROCr's fragment heap
++// hands a freed page straight back to the next allocation of the same size.
++bool VirtualGPU::needsTcFence() const {
++  return CLR_GFX8_TC_INVALIDATE && dev().isa().versionMajor() <= 8;
++}
 +
++// ================================================================================================
++// One AQL slot of raw PM4, in the gfx8 PM4-in-an-AQL-slot form that ROCr's AqlQueue::ExecutePM4
++// uses, with the payload inline instead of in an indirect buffer. The trailing RELEASE_MEM with
++// EVENT_INDEX(AQL) retires the slot.
++//
++// The CP starts a PM4 slot while the dispatch ahead of it is still running, and ACQUIRE_MEM waits
++// for nothing that came before it. Lines that the previous kernel's last workgroups load after a
++// bare invalidate survive into the next kernel: a split-K GEMM whose workgroups load C through
++// buffer descriptors with bit 27 clear and then add into it atomically leaves partial sums in L1
++// for the kernel that reads C next. CS_PARTIAL_FLUSH makes the CP wait until every earlier
++// dispatch on the queue has completed; the kernel behind the slot waits for the same thing through
++// its barrier bit, so in an in-order stream the wait only moves earlier.
++//
++// CP_COHER_CNTL asks for the vector L1 (TCL1) and the scalar cache (SH_KCACHE): the vector L1 is
++// the cache that serves stale lines, and the scalar cache costs about half a percent more. The L2
++// pair (TC, TC_WB) is left out because shader copies write through L2, and the instruction cache
++// because ROCr invalidates it when a code object loads.
++void VirtualGPU::writeTcFenceSlot(uint64_t index) {
 +  constexpr uint32_t kSlotDwords = 16;
-+  // PM4 header: type 3, count = size_dw - 2, shader_type 0 for gfx8.
 +  constexpr uint32_t kPm4Type3 = 3u << 30;
-+  constexpr uint32_t kAcquireMemHdr = kPm4Type3 | ((7u - 2u) << 16) | (0x58u << 8);
-+  constexpr uint32_t kNopHdr = kPm4Type3 | ((2u - 2u) << 16) | (0x10u << 8);
-+  constexpr uint32_t kReleaseMemHdr = kPm4Type3 | ((7u - 2u) << 16) | (0x49u << 8);
-+  constexpr uint32_t kTcWbActionEna = 1u << 18;
-+  constexpr uint32_t kTcActionEna = 1u << 23;
++  constexpr uint32_t kEventWrite = 0x46u, kAcquireMem = 0x58u, kReleaseMem = 0x49u;
++  constexpr uint32_t kTcl1ActionEna = 1u << 22;
++  constexpr uint32_t kShKcacheActionEna = 1u << 27;
++  constexpr uint32_t kCsPartialFlush = (4u << 8) | 0x07u;  // EVENT_INDEX 4, CS_PARTIAL_FLUSH
 +  constexpr uint32_t kReleaseEventIndexAql = 7u << 8;
-+  static_assert((kAcquireMemHdr & kBarrierBit) == 0,
-+                "the TC slot must not look like an AQL barrier packet");
++  // ROCr's PM4_HDR sets SHADER_TYPE only for gfxip 7.
++  const uint32_t shaderType = (dev().isa().versionMajor() == 7) ? (1u << 1) : 0u;
++  auto pm4Header = [shaderType](uint32_t opcode, uint32_t dwords) {
++    return kPm4Type3 | ((dwords - 2u) << 16) | (opcode << 8) | shaderType;
++  };
++  // The CP reads the slot's first dword as an AQL header until it recognises PM4. It must read
++  // as a vendor packet without the barrier bit, or the slot would order itself into the
++  // stream-ordering state that OptimizeStreamOrderingBarrier keeps.
++  constexpr uint32_t kGfx8EventWriteHdr = kPm4Type3 | (0x46u << 8);
++  static_assert((kGfx8EventWriteHdr & 0xFFu) == HSA_PACKET_TYPE_VENDOR_SPECIFIC);
++  static_assert((kGfx8EventWriteHdr & (1u << HSA_PACKET_HEADER_BARRIER)) == 0);
 +
 +  uint32_t slot[kSlotDwords] = {0};
-+  slot[0] = kAcquireMemHdr;
-+  slot[1] = kTcActionEna | kTcWbActionEna;
-+  slot[2] = 0xFFFFFFFFu;  // COHER_SIZE, in 256-byte granules
-+  slot[3] = 0xFFu;        // COHER_SIZE_HI -> whole address space
-+  slot[7] = kNopHdr;
-+  slot[9] = kReleaseMemHdr;
++  slot[0] = pm4Header(kEventWrite, 2);
++  slot[1] = kCsPartialFlush;
++  slot[2] = pm4Header(kAcquireMem, 7);
++  slot[3] = kTcl1ActionEna | kShKcacheActionEna;  // CP_COHER_CNTL 0x08400000
++  slot[4] = 0xFFFFFFFFu;  // COHER_SIZE, in 256-byte granules
++  slot[5] = 0xFFu;        // COHER_SIZE_HI: the whole address space
++  slot[8] = 0x0000000Au;  // poll interval, as gfx_v8_0_emit_mem_sync_compute uses
++  slot[9] = pm4Header(kReleaseMem, 7);
 +  slot[10] = kReleaseEventIndexAql;
 +
-+  const uint32_t queueMask = gpu_queue_->size - 1;
-+  const AqlSlotReservation reservation = ReserveAqlSlots(1);
-+  const uint64_t index = reservation.start_slot;
-+  CompleteAqlSubmission(reservation);
-+
 +  uint32_t* dst = reinterpret_cast<uint32_t*>(gpu_queue_->base_address) +
-+                  ((index & queueMask) * kSlotDwords);
-+  for (uint32_t i = 1; i < kSlotDwords; ++i) dst[i] = slot[i];
++                  ((index & (gpu_queue_->size - 1)) * kSlotDwords);
++  for (uint32_t i = 1; i < kSlotDwords; ++i) {
++    dst[i] = slot[i];
++  }
++  // The first dword turns the slot valid, so it goes last.
 +  amd::nontemporalStoreFence();
-+  packet_store_release(dst, static_cast<uint16_t>(slot[0]),
-+                       static_cast<uint16_t>(slot[0] >> 16));
++  __atomic_store_n(dst, slot[0], __ATOMIC_RELEASE);
++}
 +
-+  return true;
++// ================================================================================================
++void VirtualGPU::insertTcFence() {
++  AqlSlotReservation reservation = ReserveAqlSlots(1);
++  CompleteAqlSubmission(reservation);
++  writeTcFenceSlot(reservation.start_slot);
 +}
 +
  // ================================================================================================
  template <typename AqlPacket>
  bool VirtualGPU::dispatchGenericAqlPacket(AqlPacket* packet, uint16_t header, uint16_t rest,
-@@ -1544,6 +1619,11 @@ bool VirtualGPU::dispatchGenericAqlPacket(AqlPacket* packet, uint16_t header, ui
-   const uint32_t queueSize = gpu_queue_->size;
+@@ -1545,14 +1621,25 @@ bool VirtualGPU::dispatchGenericAqlPacket(AqlPacket* packet, uint16_t header, ui
    const uint32_t queueMask = queueSize - 1;
  
-+  if constexpr (std::is_same_v<AqlPacket, hsa_kernel_dispatch_packet_t> ||
-+                std::is_same_v<AqlPacket, hsa_amd_ext_kernel_dispatch_packet_t>) {
-+    if (!insertTcFence()) return false;
-+  }
-+
    const bool header_requested_barrier = (header & kBarrierBit) != 0;
-   AqlSlotReservation reservation = ReserveAqlSlots(1);
-   const uint64_t index = reservation.start_slot;
-@@ -2374,6 +2454,23 @@ bool VirtualGPU::releaseGpuMemoryFence(bool skip_cpu_wait) {
+-  AqlSlotReservation reservation = ReserveAqlSlots(1);
+-  const uint64_t index = reservation.start_slot;
++  // The cache-maintenance slot and the dispatch take one reservation, so that no packet of
++  // another stream on the same hardware queue lands between them and loads lines the slot
++  // was meant to invalidate.
++  constexpr bool kIsKernelDispatch =
++      std::is_same_v<AqlPacket, hsa_kernel_dispatch_packet_t> ||
++      std::is_same_v<AqlPacket, hsa_amd_ext_kernel_dispatch_packet_t>;
++  const bool tc_fence = kIsKernelDispatch && needsTcFence();
++  const size_t packet_offset = tc_fence ? 1 : 0;
++  AqlSlotReservation reservation = ReserveAqlSlots(packet_offset + 1);
++  const uint64_t index = reservation.start_slot + packet_offset;
+   adjustHeader(header);
+   if (header_requested_barrier) {
+     OptimizeStreamOrderingBarrier(header, reservation);
+   }
+-  RecordAqlPacketHeader(reservation, 0, header);
++  RecordAqlPacketHeader(reservation, packet_offset, header);
+   CompleteAqlSubmission(reservation);
++  if (tc_fence) {
++    writeTcFenceSlot(reservation.start_slot);
++  }
+ 
+   bool attachSignal = timestamp_ != nullptr || attach_signal;
+   // Get active signal for current dispatch if profiling is necessary
+@@ -2374,6 +2461,15 @@ bool VirtualGPU::releaseGpuMemoryFence(bool skip_cpu_wait) {
    if (GetStateFlag(kHasPendingDispatch) || isFenceDirty() || !Barriers().IsExternalSignalListEmpty()) {
      // Dispatch barrier packet into the queue
      dispatchBarrierPacket(kBarrierPacketHeader);
-+
-+    // gfx7/gfx8: a copy engine reads physical memory and never looks at the shader
-+    // TC, so nothing the producer kernels did is guaranteed visible to it until the
-+    // caches are pushed out. Both DmaBlitManager::readBuffer and ::writeBuffer fence
-+    // here before submitting to SDMA, which makes this the one place covering every
-+    // non-shader reader of GPU memory.
-+    //
-+    // Order matters twice over. The writeback must follow the barrier above, because
-+    // that barrier is what carries the dependency signals of producers on *other*
-+    // queues: flush ahead of it and the kernels being waited for are still free to
-+    // dirty the caches afterwards (measured on gfx803: flushing first leaves a
-+    // cross-stream producer/consumer pair corrupting at 16/240 instead of 0/240).
-+    // And a second barrier must follow the writeback, because a following copy waits
-+    // on the queue's current completion signal -- it has to be one that retires only
-+    // once the flush has.
-+    if (!insertTcFence()) return false;
-+    dispatchBarrierPacket(kBarrierPacketHeader);
++    // The copy engine and the host read memory and never the shader caches, and
++    // DmaBlitManager::readBuffer and ::writeBuffer both fence here before handing a transfer
++    // over. The slot must sit behind the barrier above, which carries the dependency signals of
++    // producers on other queues, and a barrier must follow it, because the next copy waits on the
++    // queue's current completion signal and that has to retire after the slot.
++    if (needsTcFence()) {
++      insertTcFence();
++      dispatchBarrierPacket(kBarrierPacketHeader);
++    }
      ClearStateFlag(kHasPendingDispatch);
      skippedDispatches_ = 0;
      ClearStateFlag(kRetainExternalSignals);
-@@ -5386,6 +5483,18 @@ void VirtualGPU::submitMarker(amd::Marker& vcmd) {
-     SetCoalesceWindow(0, nullptr);
-   } else {
-     profilingBegin(vcmd);
-+
-+    // gfx7/gfx8: an event record is where another queue becomes allowed to read what this
-+    // queue wrote. A writeback enqueued on the *reading* queue cannot be ordered behind a
-+    // kernel on this one, because the CIK CP takes raw PM4 out of an AQL ring without
-+    // consulting the AQL dependency chain (measured: 10-21 corruptions per 960 cross-stream
-+    // host copies). Write it back here, in the queue that owns the dirty lines, where the
-+    // ring order does put it behind those kernels and in front of the barrier whose
-+    // completion signal the reader's wait chain is built from.
-+    if (CLR_GFX8_TC_RECORD_FENCE && vcmd.coalesceEvent() != 0 && !insertTcFence()) {
-+      LogError("gfx803: TC writeback at event record failed");
-+    }
-+
-     const Settings& settings = dev().settings();
-     hsa_signal_t ipc_s{0};
-     if (vcmd.ipcCompletionSignal() != nullptr) {
+@@ -5431,6 +5527,14 @@ void VirtualGPU::submitMarker(amd::Marker& vcmd) {
+           dispatchBarrierPacket(kNopPacketHeader, false);
+         }
+       } else {
++        // An event record is where another queue becomes allowed to read what this queue wrote,
++        // and only this queue can order the slot behind its own kernels: the CP takes raw PM4
++        // out of an AQL ring without consulting the AQL dependency chain. The raw slot alone,
++        // without a barrier or a completion signal, stays out of the marker's signal bookkeeping
++        // (ShouldCoalesceMarker, last_barrier_hw_event_).
++        if (CLR_GFX8_TC_RECORD_FENCE && needsTcFence()) {
++          insertTcFence();
++        }
+         // Submit a barrier with a cache flushes.
+         if (IS_WINDOWS) SetStateFlag(kForceIrq);
+         if (settings.barrier_value_packet_ && vcmd.profilingInfo().marker_ts_) {
 diff --git a/projects/clr/rocclr/device/rocm/rocvirtual.hpp b/projects/clr/rocclr/device/rocm/rocvirtual.hpp
-index fc09498f5f..ac1d27852b 100644
+index fc09498..7d2a514 100644
 --- a/projects/clr/rocclr/device/rocm/rocvirtual.hpp
 +++ b/projects/clr/rocclr/device/rocm/rocvirtual.hpp
-@@ -740,6 +740,14 @@ class VirtualGPU : public device::VirtualDevice {
-                                   bool blocking = false,
-                                   const std::vector<uint8_t>* flatMetadataData = nullptr) override;
+@@ -596,6 +596,18 @@ class VirtualGPU : public device::VirtualDevice {
+    */
+   bool releaseGpuMemoryFence(bool skip_copy_wait = false);
  
-+  //! gfx7/gfx8: publish an ACQUIRE_MEM (TC invalidate + writeback) ring slot, so a reader
-+  //! cannot be served stale shader-TC lines or copied unwritten-back bytes. Three call
-+  //! sites: ahead of a kernel dispatch, inside the pre-copy fence, and ahead of an
-+  //! event-record barrier for the benefit of a queue on the other side of that event.
-+  //! No-op (and always true) on other ISAs or when CLR_GFX8_TC_INVALIDATE=0. The slot
-+  //! publishes no completion signal, which is what makes it safe inside the marker path.
-+  bool insertTcFence();
++  //! gfx7/gfx8 with CLR_GFX8_TC_INVALIDATE on: the CP needs a PM4 cache-maintenance slot in the
++  //! ring, because it does not act on the AQL fence scopes.
++  bool needsTcFence() const;
 +
-   template <typename AqlPacket> bool dispatchGenericAqlPacket(AqlPacket* packet, uint16_t header,
-                                                               uint16_t rest, bool blocking,
-                                                               bool attach_signal = false);
++  //! Write the cache-maintenance slot (CS_PARTIAL_FLUSH, then a vector L1 and scalar cache
++  //! invalidate) into the reserved ring slot \p index. It publishes no completion signal and
++  //! rings no doorbell: the next packet's doorbell commits it.
++  void writeTcFenceSlot(uint64_t index);
++
++  //! Reserve one ring slot and write the cache-maintenance slot into it.
++  void insertTcFence();
++
+   hsa_agent_t gpu_device() const { return gpu_device_; }
+   hsa_queue_t* gpu_queue() { return gpu_queue_; }
+ 
 diff --git a/projects/clr/rocclr/utils/flags.hpp b/projects/clr/rocclr/utils/flags.hpp
-index f8cad26828..80791bcd8b 100644
+index f8cad26..af4f923 100644
 --- a/projects/clr/rocclr/utils/flags.hpp
 +++ b/projects/clr/rocclr/utils/flags.hpp
-@@ -171,6 +171,17 @@ release(uint, HIP_HOST_COHERENT, 0,                                           \
+@@ -171,6 +171,15 @@ release(uint, HIP_HOST_COHERENT, 0,                                           \
  release(uint, AMD_OPT_FLUSH, 1,                                               \
          "Kernel flush option , 0x0 = Use system-scope fence operations."      \
          "0x1 = Use device-scope fence operations when possible.")             \
 +release(bool, CLR_GFX8_TC_INVALIDATE, true,                                   \
-+        "gfx7/gfx8 only: emit a PM4 ACQUIRE_MEM (TC invalidate + writeback) in \
-+front of every kernel dispatch and ahead of the fence that precedes copy-engine \
-+work, because on CIK/VI the AQL acquire/release fence scope is ignored: a kernel \
-+can read bytes an earlier kernel overwrote, and SDMA can copy them out of \
-+physical memory before the writer's dirty lines are written back. 0 = off.")   \
-+release(bool, CLR_GFX8_TC_RECORD_FENCE, true,                                      \
-+        "gfx7/gfx8 only: also emit the ACQUIRE_MEM writeback ahead of an event-record     \
-+        barrier, so a queue that is about to be waited on publishes its shader TC lines   \
-+        in its own ring. Off leaves cross-stream host copies reading bytes the producer   \
-+        has not written back.")                                                           \
++        "gfx7/gfx8 only: put a PM4 ring slot (wait for earlier dispatches, "        \
++        "then invalidate the vector L1 and the scalar cache) ahead of every "       \
++        "kernel dispatch and inside the fence that precedes copy-engine work, "     \
++        "because the CP does not act on the AQL fence scopes on these ASICs. "      \
++        "0 = off.")                                                                 \
++release(bool, CLR_GFX8_TC_RECORD_FENCE, true,                                 \
++        "gfx7/gfx8 only: also put the slot ahead of an event-record barrier, "      \
++        "on the queue that is about to be waited on. 0 = off.")                     \
  release(bool, AMD_DIRECT_DISPATCH, IS_LINUX,                                  \
          "Enable direct kernel dispatch.")                                     \
  release(uint, HIP_HIDDEN_FREE_MEM, 0,                                         \

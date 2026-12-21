@@ -92,5 +92,17 @@ if [ -n "$_triton_ref" ]; then
     echo "pin: TRITON_REF=$_triton_ref (already an exact commit)"
 fi
 
+# The llvm target's sources are exact commits for the same reason, and they must
+# match the base image rather than follow a branch (see docker-bake.hcl).
+for _name in LLVM_REF SPIRV_TRANSLATOR_REF SPIRV_HEADERS_REF; do
+    _value="$(_bake_arg "$_name")"
+    if [ -z "$_value" ]; then
+        echo "FATAL: docker-bake.hcl declares no value for $_name" >&2
+        exit 1
+    fi
+    GFX803_PINS="$GFX803_PINS $_name=$_value"
+    echo "pin: $_name=$_value (already an exact commit)"
+done
+
 export GFX803_PINS="${GFX803_PINS# }"
 rm -f "$_pins_graph"

@@ -1,0 +1,65 @@
+Work taken from spy1134/rocm-gfx803
+====================================
+
+These files contain work by spy1134 from https://github.com/spy1134/rocm-gfx803,
+taken whole or adapted. Each file says so in its header. That work is under the
+MIT License, with this copyright notice:
+
+    Copyright (c) 2026 spy1134
+
+patches/llvm/callee-implicit-kernarg.patch
+patches/llvm/gfx8-flat-lds-m0.patch
+patches/llvm/gfx8-dynamic-lds-align.patch
+patches/llvm/gfx8-carry-add-sub-clamp.patch
+patches/llvm/gfx8-m0-preserved-across-calls.patch
+patches/llvm/gfx8-no-i8-slp-vf.patch
+patches/llvm/sched-remat-revert-spilling-region.patch
+patches/llvm/sched-revert-by-summed-excess.patch
+patches/llvm/gfx8-half-cast-cost.patch
+patches/llvm/gfx8-mad24-shared-sdwa-extract.patch
+patches/llvm/ockl-gfx8-signal-returning-atomics.patch
+patches/llvm/check-codegen.sh
+patches/llvm/check-codegen-remat.ll
+patches/llvm/check-codegen-fattn.ll
+patches/llvm/check-comgr.sh
+patches/llvm/check-llvm.sh
+scripts/build/llvm.sh
+scripts/build/install-llvm.sh
+scripts/build/rocsparse.sh
+patches/rocm-systems/gfx803-tc-invalidate-acquire-mem.patch
+patches/rocm-systems/paged-host-mem-private.patch
+patches/rocm-systems/gfx8-no-image-support.patch
+patches/rocm-systems/gfx8-sdma-blit.patch
+patches/miopen/bn-spatial-variant1-unaligned-hw.patch
+patches/miopen/conv-direct-fwd-grouped-oob.patch
+patches/miopen/winograd-f2x3-hip-gfx803.patch
+patches/rocblas/sgemm-shim/sgemm_shim.cpp
+patches/rocblas/sgemm-shim/gfx803_sgemm.h
+tools/correctness-suite/wgm_sweep.cpp
+
+check-codegen-remat.ll and check-codegen-fattn.ll are compiled from llama.cpp
+(MIT). The patches modify upstream projects (LLVM, CLR, ROCR-Runtime, MIOpen). The
+upstream code in them, and the patched result, stay under the license of the
+project that each one patches.
+
+MIT License
+
+Copyright (c) 2026 spy1134
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

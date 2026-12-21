@@ -1,0 +1,122 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): FLAT accesses on
+GFX6-GFX8 initialise and use M0
+
+Verified on real hardware by spy1134 in
+https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
+RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A3,
+its docs/migration/results/a3.md):
+tools/gate/compiler/flatlds.hip, built with the image's hipcc: 64 of 64 values
+right through LDS and through global memory, with M0 as the wave finds it
+and after the kernel set M0 to 0. Built with callee-implicit-kernarg.patch and
+without this one, 64 of 64 values read through LDS are 0 after M0 is set to 0; built with
+the stock 10.2 compiler the callee's LDS cast faults first (callee-implicit-kernarg.patch).
+
+Generic (gfx6-gfx8; gfx803 is where it was found and tested). The same code
+is in llvm-project main (FLATInstructions.td still carries "TODO: M0 if it
+could possibly access LDS (before gfx9? only)?").
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
+for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
+patch) needs no card and runs in every build of the llvm and python-base
+targets.
+
+WHY
+---
+On gfx6-gfx8 a FLAT load, store or atomic whose address falls in the LDS
+aperture is range-checked against M0, like a DS instruction (AMDGPUUsage:
+"Flat access to LDS requires hardware aperture setup and M0 (GFX7-GFX8)
+register setup"). LLVM initialises M0 (s_mov_b32 m0, -1) only for accesses
+whose address space is LOCAL or REGION, and the FLAT instructions do not
+read M0, so an access through a generic pointer that points into LDS runs
+with whatever M0 holds. With M0 below the address the access is dropped:
+stores are lost and loads return 0, with no fault.
+
+It shows when the compiler cannot resolve the pointer to an LDS address, for
+example a non-inlined function that returns a pointer into a __shared__
+array or into global memory depending on an argument:
+
+  __attribute__((noinline)) __device__ int *slot(int i, int *g, bool useg) {
+      __shared__ int a[64]; return useg ? g + i : a + i; }
+  ... *slot(t, g, false) = v; __syncthreads(); x = *slot(63 - t, g, false);
+
+The shipped ROCm 10.2 compiler emits flat_store_dword and flat_load_dword for
+these accesses with no M0 initialisation anywhere in the kernel, so the result
+depends on what M0 holds when the wave reaches them, which nothing defines.
+With the ROCm 6.4.4 runtime every value read back was 0; with the 10.2 runtime
+the value M0 has at wave start happens to let them through. When the kernel
+first leaves M0 at 0, as an s_sendmsg or an inline-asm block can, every value
+read through LDS is 0 on the RX 590 (64 of 64), and the same kernel through
+global memory is right (compiled with callee-implicit-kernarg.patch and without this one: with
+neither, the callee's LDS cast faults first). With the function inlined (DS
+instructions) the compiler sets M0 itself. When the callee can only return LDS
+pointers, LLVM 24 rewrites the accesses to DS instructions, and the bug does
+not show.
+
+WHAT
+----
+- glueCopyToM0LDSInit glues M0 = -1 to FLAT-address-space loads, stores and
+  atomics on targets where ldsRequiresM0Init() holds, as it does for LOCAL.
+- SIFixSGPRCopies adds an implicit use of M0 to those FLAT instructions
+  before it merges M0 initialisations. Without the use the glued init is a
+  dead definition, and the merge and later passes move it past the access
+  or drop it.
+Global and constant accesses, which gfx8 also emits as flat_*, carry
+address space 1 or 4 in their memory operand and are not touched. GlobalISel
+(AMDGPUInstructionSelector::initM0) is not changed; HIP selects with
+SelectionDAG.
+
+With the patch, `s_mov_b32 m0, -1` precedes the generic accesses in the example
+above. The AMDGPU calling convention makes M0 preserved across calls on
+gfx6-gfx8, so SIFixSGPRCopies merges the initialisations on both sides of a
+call into one, for DS and FLAT accesses alike. A non-inlined callee that writes
+M0 (s_sendmsg, for one) does not restore it, so an LDS access after such a call
+still runs with the callee's M0; that is a separate defect, in DS accesses as
+much as in FLAT ones, and this patch does not change it.
+
+diff --git a/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp b/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
+index ff58f5603..777f079bd 100644
+--- a/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
++++ b/llvm/lib/Target/AMDGPU/AMDGPUISelDAGToDAG.cpp
+@@ -459,6 +459,12 @@ SDNode *AMDGPUDAGToDAGISel::glueCopyToM0LDSInit(SDNode *N) const {
+     if (Subtarget->ldsRequiresM0Init())
+       return glueCopyToM0(
+           N, CurDAG->getSignedTargetConstant(-1, SDLoc(N), MVT::i32));
++  } else if (AS == AMDGPUAS::FLAT_ADDRESS) {
++    // A generic pointer can hit the LDS aperture, and gfx6-8 range-check that
++    // access against M0 as well; an uninitialised M0 drops the access.
++    if (Subtarget->ldsRequiresM0Init())
++      return glueCopyToM0(
++          N, CurDAG->getSignedTargetConstant(-1, SDLoc(N), MVT::i32));
+   } else if (AS == AMDGPUAS::REGION_ADDRESS) {
+     MachineFunction &MF = CurDAG->getMachineFunction();
+     unsigned Value = MF.getInfo<SIMachineFunctionInfo>()->getGDSSize();
+diff --git a/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp b/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp
+index 964ddde0f..262b25ddc 100644
+--- a/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp
++++ b/llvm/lib/Target/AMDGPU/SIFixSGPRCopies.cpp
+@@ -809,6 +809,25 @@ bool SIFixSGPRCopies::run(MachineFunction &MF) {
+   while (!Relegalize.empty())
+     TII->legalizeOperands(*Relegalize.pop_back_val(), MDT);
+ 
++  // On targets that range-check LDS accesses against M0, a FLAT access can
++  // reach LDS through the aperture, and selection glued an M0 init to it. The
++  // instruction itself does not read M0, which leaves that init dead: the
++  // merge below and later passes may then move it past the access or drop it.
++  if (ST.ldsRequiresM0Init()) {
++    for (MachineBasicBlock &MBB : MF) {
++      for (MachineInstr &MI : MBB) {
++        if (!TII->isFLAT(MI) || TII->isFLATGlobal(MI) || TII->isFLATScratch(MI) ||
++            MI.memoperands_empty() || MI.readsRegister(AMDGPU::M0, TRI))
++          continue;
++        if (llvm::any_of(MI.memoperands(), [](const MachineMemOperand *MMO) {
++              return MMO->getAddrSpace() == AMDGPUAS::FLAT_ADDRESS;
++            }))
++          MI.addOperand(MachineOperand::CreateReg(AMDGPU::M0, /*isDef=*/false,
++                                                  /*isImp=*/true));
++      }
++    }
++  }
++
+   if (MF.getTarget().getOptLevel() > CodeGenOptLevel::None && EnableM0Merge)
+     hoistAndMergeSGPRInits(AMDGPU::M0, *MRI, TRI, *MDT, TII);
+ 

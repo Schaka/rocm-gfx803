@@ -1,0 +1,179 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): dynamic LDS is
+16-byte aligned where LDS accesses must be aligned
+
+Verified on real hardware by spy1134 in
+https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
+RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A3,
+its docs/migration/results/a3.md):
+tools/gate/compiler/dynlds.hip, built with the image's hipcc: out[0] is right
+for fp16 and fp32, with the scratch store inline and in a non-inlined
+function. Built with the stock 10.2 compiler, the fp16 kernel with the
+function returns 5.96e-05. torch.mode in the PyTorch image built with this
+compiler: 39 of 39 cases right (docs/migration/results/a6.md).
+
+Generic (subtargets without unaligned DS access: gfx8 and older; gfx803 is
+where it was found and tested). The same code is in llvm-project main.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
+for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
+patch) needs no card and runs in every build of the llvm and python-base
+targets.
+
+WHY
+---
+Dynamic LDS (`extern __shared__ char shmem[]`) starts right after a
+kernel's static LDS, aligned only to the dynamic variable's own alignment,
+1 for a char array. CUDA aligns dynamic shared memory to 16 bytes, and
+CUDA code relies on it: it declares the buffer as char and casts it to
+wider types. On gfx9 and later unaligned DS accesses work, so the cast is
+harmless there. gfx8 has no unaligned DS access: a ds_write_b32 or
+ds_read_b32 at an address that is not a multiple of 4 uses the address
+rounded down, and reads or overwrites the bytes before it (an explicit
+ds_write_b32 at LDS byte 2 writes bytes 0-3 on the RX 590, with the ROCm
+6.4.4 and with the 10.2 runtime).
+
+PyTorch's torch.mode (TensorModeKernel.cuh, compute_mode) keeps the mode in
+a static `__shared__ T mode` and later reuses the dynamic buffer as
+`unsigned` scratch. For fp16, `mode` is the kernel's only static LDS (2
+bytes) and the dynamic buffer starts at byte 2, so the scratch store at byte
+2 lands on bytes 0-3 and replaces the mode with the low half of an index:
+torch.mode of [1, 2, 2, 3, 3, 3, 0.5] in fp16 on the GPU returns 2.98e-07
+(bit pattern 0x0005, the index of the last 3) instead of 3 (measured with
+ROCm 6.4.4). fp32 is right, because there the static size is 4.
+
+The shipped ROCm 10.2 compiler places the dynamic buffer the same way: a
+gfx803 kernel with a 2-byte static LDS variable and an
+`external addrspace(3) global [0 x i8], align 1` written as i32 gets
+`ds_write_b32` at byte 2 and `.amdhsa_group_segment_fixed_size 2`. Where it
+can see the buffer's address in the access, LLVM 24 splits a 4-byte access
+at byte 2 into byte accesses, which is right but slow; a non-inlined
+function that gets the buffer as a pointer cannot, and its 4-byte store
+lands on the aligned-down address.
+
+Repro (hipcc -O2 --offload-arch=gfx803):
+
+  __attribute__((noinline)) __device__ void put(unsigned* p, unsigned i, unsigned v) { p[i] = v; }
+  template <typename T> __global__ void k(const T* in, T* out) {
+      extern __shared__ char shmem[];
+      T* smem = reinterpret_cast<T*>(shmem);
+      smem[threadIdx.x] = in[threadIdx.x]; __syncthreads();
+      __shared__ T mode;
+      if (threadIdx.x == 0) mode = smem[3];
+      __syncthreads();
+      if (threadIdx.x < 16) put(reinterpret_cast<unsigned*>(shmem), threadIdx.x, 1000u + threadIdx.x);
+      __syncthreads();
+      if (threadIdx.x == 0) out[0] = mode; }
+
+With T = __half and the shipped compiler shmem is at LDS byte 2 and out[0]
+is 5.96e-05 (0x03E8, the low half of 1000) on the RX 590; with the store
+written inline instead of in put() it is right. Declared
+`extern __shared__ __attribute__((aligned(16))) char shmem[]` the buffer is
+at byte 16 and both forms are right.
+
+WHAT
+----
+On subtargets without unaligned DS access, dynamic LDS gets an alignment of
+at least 16: AMDGPUMachineFunctionInfo::setDynLDSAlign raises the alignment
+it pads the static size to (SIMachineFunctionInfo sets the minimum from the
+subtarget), and AMDGPULowerModuleLDS gives the representative dynamic LDS
+variable it creates for kernels that reach dynamic LDS through functions the
+same minimum, so the address it records matches the one instruction
+selection computes. A kernel's static LDS size grows by at most 15 bytes.
+Subtargets with unaligned DS access are unchanged.
+
+With the patch the example above gets `ds_write_b32` at byte 16.
+
+diff --git a/llvm/lib/Target/AMDGPU/AMDGPULowerModuleLDSPass.cpp b/llvm/lib/Target/AMDGPU/AMDGPULowerModuleLDSPass.cpp
+index 52db54dfc..6769a38ab 100644
+--- a/llvm/lib/Target/AMDGPU/AMDGPULowerModuleLDSPass.cpp
++++ b/llvm/lib/Target/AMDGPU/AMDGPULowerModuleLDSPass.cpp
+@@ -179,6 +179,7 @@
+ #include "AMDGPU.h"
+ #include "AMDGPUMemoryUtils.h"
+ #include "AMDGPUTargetMachine.h"
++#include "GCNSubtarget.h"
+ #include "Utils/AMDGPUBaseInfo.h"
+ #include "llvm/ADT/BitVector.h"
+ #include "llvm/ADT/STLExtras.h"
+@@ -805,7 +806,7 @@ public:
+ 
+   static GlobalVariable *
+   buildRepresentativeDynamicLDSInstance(Module &M, GVUsesInfoTy &LDSUsesInfo,
+-                                        Function *func) {
++                                        Function *func, Align MinAlign) {
+     // Create a dynamic lds variable with a name associated with the passed
+     // function that has the maximum alignment of any dynamic lds variable
+     // reachable from this kernel. Dynamic LDS is allocated after the static LDS
+@@ -820,7 +821,10 @@ public:
+ 
+     LLVMContext &Ctx = M.getContext();
+     const DataLayout &DL = M.getDataLayout();
+-    Align MaxDynamicAlignment(1);
++    // At least the alignment AMDGPUMachineFunctionInfo::setDynLDSAlign gives
++    // the dynamic LDS of a kernel on this subtarget, so that the address
++    // recorded here is the one instruction selection computes.
++    Align MaxDynamicAlignment = MinAlign;
+ 
+     auto UpdateMaxAlignment = [&MaxDynamicAlignment, &DL](GlobalVariable *GV) {
+       if (AMDGPU::isDynamicLDS(*GV)) {
+@@ -871,8 +875,12 @@ public:
+             reportFatalUsageError("anonymous kernels cannot use LDS variables");
+           }
+ 
+-          GlobalVariable *N =
+-              buildRepresentativeDynamicLDSInstance(M, LDSUsesInfo, func);
++          const Align MinAlign =
++              TM.getSubtarget<GCNSubtarget>(*func).hasUnalignedDSAccessEnabled()
++                  ? Align(1)
++                  : Align(16);
++          GlobalVariable *N = buildRepresentativeDynamicLDSInstance(
++              M, LDSUsesInfo, func, MinAlign);
+ 
+           KernelToCreatedDynamicLDS[func] = N;
+ 
+diff --git a/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.cpp b/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.cpp
+index ea8265a2a..73a4d2cd9 100644
+--- a/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.cpp
++++ b/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.cpp
+@@ -219,8 +219,9 @@ void AMDGPUMachineFunctionInfo::setDynLDSAlign(const Function &F,
+   const DataLayout &DL = M->getDataLayout();
+   assert(GV.getGlobalSize(DL) == 0);
+ 
+-  Align Alignment =
+-      DL.getValueOrABITypeAlignment(GV.getAlign(), GV.getValueType());
++  Align Alignment = std::max(
++      MinDynLDSAlign,
++      DL.getValueOrABITypeAlignment(GV.getAlign(), GV.getValueType()));
+   if (Alignment <= DynLDSAlign)
+     return;
+ 
+diff --git a/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.h b/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.h
+index c65592bd9..30bce27d8 100644
+--- a/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.h
++++ b/llvm/lib/Target/AMDGPU/AMDGPUMachineFunctionInfo.h
+@@ -46,6 +46,12 @@ protected:
+   /// stages.
+   Align DynLDSAlign;
+ 
++  /// Least alignment of dynamic shared memory. Code written for CUDA relies on
++  /// dynamic shared memory being 16-byte aligned and casts it to wider types;
++  /// where LDS accesses must be aligned (gfx8 and older), an access through
++  /// such a cast at a smaller alignment hits the aligned-down address.
++  Align MinDynLDSAlign;
++
+   // Flag to check dynamic LDS usage by kernel.
+   bool UsesDynamicLDS = false;
+ 
+diff --git a/llvm/lib/Target/AMDGPU/SIMachineFunctionInfo.cpp b/llvm/lib/Target/AMDGPU/SIMachineFunctionInfo.cpp
+index d1df50d26..fcb6f0bf4 100644
+--- a/llvm/lib/Target/AMDGPU/SIMachineFunctionInfo.cpp
++++ b/llvm/lib/Target/AMDGPU/SIMachineFunctionInfo.cpp
+@@ -56,6 +56,8 @@ SIMachineFunctionInfo::SIMachineFunctionInfo(const Function &F,
+       IsWholeWaveFunction(F.getCallingConv() ==
+                           CallingConv::AMDGPU_Gfx_WholeWave) {
+   const GCNSubtarget &ST = *STI;
++  if (!ST.hasUnalignedDSAccessEnabled())
++    MinDynLDSAlign = Align(16);
+   FlatWorkGroupSizes = ST.getFlatWorkGroupSizes(F);
+   WavesPerEU = ST.getWavesPerEU(F);
+   MaxNumWorkGroups = AMDGPU::getMaxNumWorkGroups(F);

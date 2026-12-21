@@ -1,0 +1,139 @@
+AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841, with 0001-0008): on
+gfx8 the cost model prices 16-bit truncations and bitcasts as the hardware
+runs them
+
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT), where it is
+patch 0009. The numbers 0001 to 0010 in this header follow that repository's
+order, which is also the order in which scripts/build/llvm.sh applies the
+patches here: 0001 callee-implicit-kernarg, 0002 gfx8-flat-lds-m0, 0003
+gfx8-dynamic-lds-align, 0004 gfx8-carry-add-sub-clamp, 0005
+gfx8-m0-preserved-across-calls, 0006 gfx8-no-i8-slp-vf, 0007
+sched-remat-revert-spilling-region, 0008 sched-revert-by-summed-excess, 0009
+gfx8-half-cast-cost, 0010 gfx8-mad24-shared-sdwa-extract. Paths under docs/ and
+tools/, and Dockerfile-Ollama, are in that repository. NOT YET RE-VERIFIED ON
+REAL HARDWARE in this repository's image.
+
+Verified on real hardware by spy1134, RX 590 (gfx803), for correctness: the base images
+built with this patch (phases R3 to R5, docs/migration/results/r3.md, r4.md
+and the R5 row of docs/migration/ROADMAP.md) pass every runtime, compiler,
+BLAS, MIOpen and PyTorch gate group with its reference result, including the
+PyTorch OpInfo sweeps in fp32 and fp16. The speed figures below are
+compile-level. Not timed on the card: the costs this patch brings to some
+16-bit PyTorch kernels of the base image (r3.md), the largest being the bf16
+AbsMax/AbsMin reduce kernels at 48 -> 52 VGPRs and the Half prod reduction at
+48 -> 50, each of which crosses gfx8's occupancy step from 5 to 4 waves per
+SIMD.
+
+Scope: subtargets without VOP3P instructions (gfx8 and older). From gfx9 on,
+packed 16-bit arithmetic makes vectors of 16-bit lanes worth building, and
+that trade is not measured here.
+
+WHY
+---
+llama.cpp b12734's Q2_K matrix kernel (mul_mat_q<Q2_K>, 512-token prompt,
+m=4096, k=14336) takes 446 ms per call with the ROCm 10.2 compiler against
+165 ms with 6.4.4's. With -fno-slp-vectorize the kernel compiles to less
+scratch than with 6.4.4, so the SLP vectorizer is the cause. Bisected with
+-debug-counter=slp-vectorized on mul_mat_q<Q2_K, 48, need_check=true>: one
+horizontal reduction (reported cost -78, tree size 65) alone takes the kernel
+from 860 to 3,104 bytes of scratch per lane. It gathers the four k-steps of
+each output's dot product into vectors, so their partial results stay live
+together until the last one is ready, instead of each being folded into the
+accumulator as it is computed.
+
+Nothing in that tree is cheaper as a vector on gfx8, which has no packed
+16-bit or 32-bit arithmetic: the multiplies, adds and conversions cost the
+same in either form. The -78 comes from the casts: trunc i32 to i16 and
+bitcast i16 to half cost 1 each as scalars and 0 as vectors, which credits
+the tree with -80. On gfx8 a 16-bit value sits alone in the low half of a
+32-bit register, so the scalar casts emit nothing, while a vector of 16-bit
+lanes made by a truncation has to be packed pair by pair.
+
+WHAT
+----
+GCNTTIImpl::getCastInstrCost, throughput cost kind, on subtargets without
+VOP3P: trunc from i32 to i16 and bitcast between 16-bit types cost 0 as
+scalars, a bitcast of 16-bit lanes costs 0, and a truncation from 32-bit to
+16-bit lanes costs one instruction per pair of lanes. The hidden option
+-amdgpu-gfx8-half-cast-cost=0 restores the old costs, so that one toolchain
+can build both variants for a comparison on the card. The checks of the gfx6
+RUN line of test/Analysis/CostModel/AMDGPU/cast.ll change with it (truncation
+of 8 and 16 i32 lanes to i16: cost 4 and 8 instead of 0) and are regenerated
+here with utils/update_analyze_test_checks.py.
+
+patches/llvm/check-codegen.sh runs the optimizer on a four-term sum of
+products whose factors come from i32 values truncated to i16 and read as
+half: the stock cost model vectorizes the truncations into one
+trunc <4 x i32> to <4 x i16>, with this patch they stay four scalar ones.
+
+VERIFICATION (compile level, gfx803)
+mul_mat_q<Q2_K, 48, need_check=true>, scratch bytes per lane / static
+scratch accesses: 6.4.4 compiler 1204 / 690; ROCm 10.2 3160 / 1996; with
+this patch 1636 / 1574; with -fno-slp-vectorize 860 / 434. The rest of the
+gap comes from about ten smaller reductions (reported cost -1 or -2) whose
+only modelled gain is a <4 x i32> LDS load; the final code has the same 944
+ds_read2_b32 with and without them, because the back end pairs the scalar
+loads anyway. This patch does not address them.
+Not measured: the effect on llama.cpp's other kernels and on the image's
+libraries.
+LLVM tests: SLPVectorizer/AMDGPU outputs unchanged; cast.ll passes on all ten
+RUN lines with the regenerated checks (opt of an AMDGPU-only build of the
+pinned tree with 0006-0009).
+
+diff --git a/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp b/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp
+index 7d0214b..ac9cb1c 100644
+--- a/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp
++++ b/llvm/lib/Target/AMDGPU/AMDGPUTargetTransformInfo.cpp
+@@ -35,6 +35,11 @@ using namespace llvm;
+ 
+ #define DEBUG_TYPE "AMDGPUtti"
+ 
++static cl::opt<bool> GFX8HalfCastCost(
++    "amdgpu-gfx8-half-cast-cost", cl::Hidden,
++    cl::desc("Cost 16-bit truncations and bitcasts as gfx8 executes them"),
++    cl::init(true));
++
+ static cl::opt<unsigned> UnrollThresholdPrivate(
+   "amdgpu-unroll-threshold-private",
+   cl::desc("Unroll threshold for AMDGPU if private memory used in a loop"),
+@@ -1022,6 +1027,21 @@ InstructionCost GCNTTIImpl::getCastInstrCost(unsigned Opcode, Type *Dst,
+                                              TTI::CastContextHint CCH,
+                                              TTI::TargetCostKind CostKind,
+                                              const Instruction *I) const {
++  // Before GFX9 no instruction operates on two packed 16-bit values: a 16-bit
++  // value sits alone in the low half of a 32-bit register. Truncating i32 to
++  // i16 and reinterpreting i16 as half then emit no instruction, while a
++  // vector of 16-bit lanes made by a truncation is packed pair by pair.
++  if (GFX8HalfCastCost && !ST->hasVOP3PInsts() &&
++      CostKind == TTI::TCK_RecipThroughput &&
++      Dst->getScalarSizeInBits() == 16 &&
++      ((Opcode == Instruction::Trunc && Src->getScalarSizeInBits() == 32) ||
++       (Opcode == Instruction::BitCast && Src->getScalarSizeInBits() == 16))) {
++    auto *DstVecTy = dyn_cast<FixedVectorType>(Dst);
++    if (!DstVecTy || Opcode == Instruction::BitCast)
++      return 0;
++    return divideCeil(DstVecTy->getNumElements(), 2) * getFullRateInstrCost();
++  }
++
+   // A bitcast between a vector of i1 and an integer packs or unpacks a mask.
+   if (Opcode == Instruction::BitCast) {
+     if (std::optional<unsigned> Elts = getNumberOfPackedMaskElts(Src);
+diff --git a/llvm/test/Analysis/CostModel/AMDGPU/cast.ll b/llvm/test/Analysis/CostModel/AMDGPU/cast.ll
+index eedca86..9543504 100644
+--- a/llvm/test/Analysis/CostModel/AMDGPU/cast.ll
++++ b/llvm/test/Analysis/CostModel/AMDGPU/cast.ll
+@@ -134,12 +134,12 @@ define i32 @zext_sext(<8 x i1> %in) {
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 16 for instruction: %D4 = zext <16 x i8> poison to <16 x i32>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 16 for instruction: %D5 = zext <16 x i1> poison to <16 x i32>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %E = trunc <4 x i64> poison to <4 x i32>
+-; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %F = trunc <8 x i32> poison to <8 x i16>
++; SLOW-NEXT:  Cost Model: Found an estimated cost of 4 for instruction: %F = trunc <8 x i32> poison to <8 x i16>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %F1 = trunc <16 x i16> poison to <16 x i8>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %F2 = trunc <8 x i32> poison to <8 x i8>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %F3 = trunc <4 x i64> poison to <4 x i8>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %G = trunc <8 x i64> poison to <8 x i32>
+-; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %G1 = trunc <16 x i32> poison to <16 x i16>
++; SLOW-NEXT:  Cost Model: Found an estimated cost of 8 for instruction: %G1 = trunc <16 x i32> poison to <16 x i16>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 0 for instruction: %G2 = trunc <16 x i32> poison to <16 x i8>
+ ; SLOW-NEXT:  Cost Model: Found an estimated cost of 10 for instruction: ret i32 poison
+ ;

@@ -47,9 +47,9 @@ afraid, without proof that the fast path is broken. Do not hide it with a
 try/catch that swallows the failure. Some bugs have no source fix. The code is
 upstream and you do not control it, or the hardware cannot do it. Say that in
 plain words and stop. Do not ship a workaround that looks like a fix.
-`wgm-miscompute.sh` is the model. It found the exact broken instruction
-sequence, and it fixed the one parameter that Tensile computes wrong. It did not
-avoid the shapes that show the bug.
+The WorkGroupMapping fix in `tensile-gfx803-fp16-nond16.patch` is the model.
+It found the exact register clash in Tensile's kernel writer and fixed the
+writer. It did not avoid the kernels or the shapes that show the bug.
 
 ### Correctness costs speed sometimes. That is fine, to a point.
 
@@ -247,7 +247,10 @@ its wheel. See the `targets=` case in
 tag. `final`'s own contexts pull the `-wheels` tag for all five. migraphx,
 rocr-clr, miopen, and rocsolver still publish only their normal image. `final`
 reads a large fraction of migraphx's `/opt/rocm`. The other three already
-publish an image close in size to what `final` copies out of it.
+publish an image close in size to what `final` copies out of it. rocsparse and
+llvm need no second image. Nothing builds from either one, so the one image
+that each publishes comes from a `FROM scratch` stage that holds only the files
+that downstream stages read.
 
 Apply the same rule when you wire a sixth from-source component into `final`
 the way triton was wired in. Before you add a `COPY --from=<new-component>` in
@@ -271,9 +274,10 @@ The derived values are `release/therock-<major.minor>` and similar. When AMD
 cuts a `release/rocm-rel-<major.minor>` branch, `MIGRAPHX_REF` follows it. For
 ROCm 10.2, AMD cut no branch and built MIGraphX from `develop`. `MIGRAPHX_REF`
 is therefore the exact commit that AMD's package names. This is the
-no-release-branch case at the end of this section. Do not pin a frozen commit SHA, and do not resolve `develop` or
-`main` per run. The mainline repo (`rocm-migraphx-ort-builder`) uses the same
-convention in its `release.yml`. The archived `rocm7.14/` line uses `release/therock-7.14` and
+no-release-branch case at the end of this section. Do not pin a frozen commit
+SHA, and do not resolve `develop` or `main` per run. The mainline repo
+(`rocm-migraphx-ort-builder`) uses the same convention in its `release.yml`. The
+archived `rocm7.14/` line uses `release/therock-7.14` and
 `release/rocm-rel-7.14`.
 
 This is safe only because CI here runs on manual dispatch and has no schedule.
@@ -291,6 +295,15 @@ a moved tip changes the layer cache key instead of being reused invisibly. See
 "Component images, pins and line provenance" in `README.md`. Nobody sets these
 values by hand. `docker-bake.hcl` keeps the branch names as the readable pin,
 and `docker buildx bake --print pins` shows them resolved.
+
+The `llvm` target is a fixed exception. It rebuilds files inside the base
+image's compiler. So `LLVM_REF`, `LLVM_BUILD_IMAGE` and the two SPIR-V refs are
+the exact commits and the image digest that the base image was built from. If
+the base image's clang names another commit, `docker/llvm.Dockerfile` stops.
+Never point `LLVM_REF` at a branch. When `ROCM_VERSION` moves, read the new
+values out of the new base image: `clang --version` names the llvm-project
+commit, and `share/therock/therock_manifest.json` names the TheRock commit whose
+workflows pin the build image and whose submodules pin the SPIR-V translator.
 
 If you add a component that has no release branch, pin it to an exact commit
 SHA. Say why in a comment next to it. This happens for a component

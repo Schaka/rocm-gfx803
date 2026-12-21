@@ -6,23 +6,27 @@ name: Build gfx803 (ROCm 10.x)
 #
 # Chain:
 #
-#   rocr-clr ─┬─ rocblas ─── rocsolver ─┐
-#             │                         ├─ migraphx ─┬─ pytorch ─┬─ torchvision ─┐
-#             └─ miopen ────────────────┘            │           ├─ torchaudio ──┤
-#                                                    └─ ort ──────┼── vllm ───────┤
-#                                                     triton ─────────────────────┴─ final
+#   llvm ─┬─ rocr-clr ─┬─ rocblas ─── rocsolver ─┐
+#         │            └─ miopen ────────────────┼─ migraphx ─┬─ pytorch ─┬─ torchvision ─┐
+#         ├─ rocsparse ──────────────────────────┘            │           ├─ torchaudio ──┤
+#         │                                                   └─ ort ──────┼── vllm ───────┤
+#         └─ triton ───────────────────────────────────────────────────────────────────────┴─ final
 #
+# llvm rebuilds the base image's AMDGPU code generator, comgr and ockl.bc with the
+# gfx8 patches. Every other job's python-base installs them over the base image,
+# so every component compiles with them, and every job pulls the llvm image.
 # rocr-clr carries the patched ROCR-Runtime and CLR that make Polaris enumerate
 # and dispatch at all, so rocblas and miopen both build on top of it. migraphx
 # links rocBLAS and MIOpen for real, not through a runtime dlopen, so it needs
 # both images at build time, and it carries rocSOLVER forward for everything
-# downstream. pytorch and ort are independent of each other. vllm needs only
-# pytorch's wheel and python-base's own stock ROCm, so it starts as soon as
-# pytorch finishes, in parallel with torchvision, torchaudio and ort, rather
-# than waiting on the rest of the torch chain. triton links no ROCm library at
-# build time and needs nothing from this chain, so it runs on its own from the
-# start. final compiles nothing: it pulls every component image and assembles
-# them.
+# downstream. rocsparse needs nothing from rocr-clr, so it builds as soon as
+# llvm publishes, and it publishes only its library. pytorch and ort are independent of each other. vllm needs
+# only pytorch's wheel and python-base's ROCm, so it starts as soon as pytorch
+# finishes, in parallel with torchvision, torchaudio and ort, rather than
+# waiting on the rest of the torch chain. triton links no ROCm library at build
+# time and needs nothing from this chain but python-base, so it starts as soon
+# as llvm publishes. final compiles nothing: it pulls every component image and
+# assembles them.
 #
 # Each component is individually skippable, because these builds are long and the
 # inputs rarely all change at once. A skipped component's downstream jobs reuse
@@ -37,6 +41,11 @@ name: Build gfx803 (ROCm 10.x)
 on:
   workflow_dispatch:
     inputs:
+      build-llvm:
+        description: 'Build the patched LLVM code generator, comgr and ockl.bc (uncheck to reuse the last published image)'
+        type: boolean
+        required: false
+        default: true
       build-rocr-clr:
         description: 'Build patched ROCR-Runtime and CLR (uncheck to reuse the last published image)'
         type: boolean
@@ -54,6 +63,11 @@ on:
         default: true
       build-rocsolver:
         description: 'Build rocSOLVER'
+        type: boolean
+        required: false
+        default: true
+      build-rocsparse:
+        description: 'Build rocSPARSE'
         type: boolean
         required: false
         default: true
@@ -121,8 +135,21 @@ on:
         default: false
 
 jobs:
+  llvm:
+    if: ${{ inputs.build-llvm }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-component.yml
+    secrets: inherit
+    with:
+      component: llvm
+      no-cache: ${{ inputs.no-cache }}
+      debug: ${{ inputs.debug }}
+
   rocr-clr:
-    if: ${{ inputs.build-rocr-clr }}
+    needs: llvm
+    if: ${{ !cancelled() && inputs.build-rocr-clr && (needs.llvm.result == 'success' || (needs.llvm.result == 'skipped' && !inputs.build-llvm)) }}
     permissions:
       contents: read
       packages: write
@@ -175,12 +202,26 @@ jobs:
       no-cache: ${{ inputs.no-cache }}
       debug: ${{ inputs.debug }}
 
+  rocsparse:
+    needs: llvm
+    if: ${{ !cancelled() && inputs.build-rocsparse && (needs.llvm.result == 'success' || (needs.llvm.result == 'skipped' && !inputs.build-llvm)) }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-component.yml
+    secrets: inherit
+    with:
+      component: rocsparse
+      no-cache: ${{ inputs.no-cache }}
+      debug: ${{ inputs.debug }}
+
   migraphx:
-    needs: [rocblas, miopen, rocsolver]
+    needs: [rocblas, miopen, rocsolver, rocsparse]
     if: ${{ !cancelled() && inputs.build-migraphx
       && (needs.rocblas.result == 'success' || (needs.rocblas.result == 'skipped' && !inputs.build-rocblas))
       && (needs.miopen.result == 'success' || (needs.miopen.result == 'skipped' && !inputs.build-miopen))
-      && (needs.rocsolver.result == 'success' || (needs.rocsolver.result == 'skipped' && !inputs.build-rocsolver)) }}
+      && (needs.rocsolver.result == 'success' || (needs.rocsolver.result == 'skipped' && !inputs.build-rocsolver))
+      && (needs.rocsparse.result == 'success' || (needs.rocsparse.result == 'skipped' && !inputs.build-rocsparse)) }}
     permissions:
       contents: read
       packages: write
@@ -191,6 +232,7 @@ jobs:
       with-rocblas-image: true
       with-miopen-image: true
       with-rocsolver-image: true
+      with-rocsparse-image: true
       no-cache: ${{ inputs.no-cache }}
       debug: ${{ inputs.debug }}
 
@@ -208,8 +250,8 @@ jobs:
       pytorch-ref: ${{ inputs.pytorch-ref }}
       # ROCm 10.1's clang does not finish TensorTopK.hip for gfx803 at -O1 or
       # higher: its instruction selection grows past 19GB and keeps going. -O0
-      # for that one file compiles in under a minute. scripts/build/pytorch.sh
-      # has the measurements.
+      # for that one file compiles in under a minute. Nobody has measured ROCm
+      # 10.2's clang on it. scripts/build/pytorch.sh has the measurements.
       tensor-topk-opt-level: '-O0'
       swap-size-gb: '24'
       no-cache: ${{ inputs.no-cache }}
@@ -260,9 +302,9 @@ jobs:
       debug: ${{ inputs.debug }}
 
   # Starts as soon as pytorch publishes, not after torchvision/torchaudio/ort:
-  # it needs only pytorch's wheel and python-base's own stock ROCm (see the
-  # comment on this file's chain diagram above), so it runs in parallel with
-  # those three rather than behind them.
+  # it needs only pytorch's wheel and python-base's ROCm (see the comment on
+  # this file's chain diagram above), so it runs in parallel with those three
+  # rather than behind them.
   vllm:
     needs: pytorch
     if: ${{ !cancelled() && inputs.build-vllm && (needs.pytorch.result == 'success' || (needs.pytorch.result == 'skipped' && !inputs.build-pytorch)) }}
@@ -277,10 +319,11 @@ jobs:
       no-cache: ${{ inputs.no-cache }}
       debug: ${{ inputs.debug }}
 
-  # No `needs`: it links no ROCm library at build time, so it has no dependency
-  # anywhere in this chain and starts immediately.
+  # It links no ROCm library at build time, so it needs only python-base, which
+  # takes the llvm image.
   triton:
-    if: ${{ inputs.build-triton }}
+    needs: llvm
+    if: ${{ !cancelled() && inputs.build-triton && (needs.llvm.result == 'success' || (needs.llvm.result == 'skipped' && !inputs.build-llvm)) }}
     permissions:
       contents: read
       packages: write
@@ -294,12 +337,14 @@ jobs:
   # Every input arrives as a published image, so this job pulls images and
   # installs wheels and compiles nothing beyond the one-file SGEMM shim.
   final:
-    needs: [rocr-clr, rocblas, miopen, rocsolver, migraphx, pytorch, torchvision, torchaudio, ort, triton, vllm]
+    needs: [llvm, rocr-clr, rocblas, miopen, rocsolver, rocsparse, migraphx, pytorch, torchvision, torchaudio, ort, triton, vllm]
     if: ${{ !cancelled()
+      && (needs.llvm.result == 'success' || (needs.llvm.result == 'skipped' && !inputs.build-llvm))
       && (needs.rocr-clr.result == 'success' || (needs.rocr-clr.result == 'skipped' && !inputs.build-rocr-clr))
       && (needs.rocblas.result == 'success' || (needs.rocblas.result == 'skipped' && !inputs.build-rocblas))
       && (needs.miopen.result == 'success' || (needs.miopen.result == 'skipped' && !inputs.build-miopen))
       && (needs.rocsolver.result == 'success' || (needs.rocsolver.result == 'skipped' && !inputs.build-rocsolver))
+      && (needs.rocsparse.result == 'success' || (needs.rocsparse.result == 'skipped' && !inputs.build-rocsparse))
       && (needs.migraphx.result == 'success' || (needs.migraphx.result == 'skipped' && !inputs.build-migraphx))
       && (needs.pytorch.result == 'success' || (needs.pytorch.result == 'skipped' && !inputs.build-pytorch))
       && (needs.torchvision.result == 'success' || (needs.torchvision.result == 'skipped' && !inputs.build-torchvision))
@@ -318,6 +363,7 @@ jobs:
       with-rocblas-image: true
       with-miopen-image: true
       with-rocsolver-image: true
+      with-rocsparse-image: true
       with-migraphx-image: true
       with-triton-image: true
       with-vllm-image: true

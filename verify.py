@@ -93,10 +93,10 @@ def main():
     print("device:", torch.cuda.get_device_name(0))
 
     step("rocBLAS GEMM numerics (torch)")
-    # This used to print the sum and assert nothing, which is exactly how gfx803
-    # shipped a rocBLAS whose sgemm returned garbage: every Tensile assembly
-    # kernel built with WorkGroupMapping != 1 miscomputes on this arch, and
-    # rocBLAS still reports success. See patches/rocblas/wgm-miscompute.sh.
+    # A wrong GEMM still returns rocblas_status_success. On this arch every
+    # Tensile assembly kernel with WorkGroupMapping > 1 computed garbage until
+    # patches/rocblas/tensile-gfx803-fp16-nond16.patch fixed the kernel writer,
+    # and the default fp32 solutions of the larger shapes below are such kernels.
     #
     # Shape matters more than size here. The picked Tensile solution depends on
     # M/N/K, and the broken kernels were selected only from M>=768. One square
@@ -117,32 +117,9 @@ def main():
         print(f"  {m}x{n}x{k}: max rel err {rel:.3g}")
         if rel > 1e-4:
             fail(f"GEMM {m}x{n}x{k} is numerically wrong (max rel err {rel:.3g}). "
-                 "rocBLAS reports success regardless -- check for WGM8 kernels in "
-                 "/opt/rocm/lib/rocblas/library.")
-
-    step("no WorkGroupMapping!=1 kernels in the rocBLAS library")
-    # Direct regression guard for the above: kernel names embed the parameters
-    # they were generated with, so a correctly patched library contains no
-    # ..._WGM8 symbol at all. Cheap, needs no GPU, and names the defect exactly.
-    import glob
-    import os
-
-    offenders = []
-    libdir = "/opt/rocm/lib/rocblas/library"
-    for path in glob.glob(os.path.join(libdir, "*gfx803*")):
-        if not os.path.isfile(path):
-            continue
-        with open(path, "rb") as fh:
-            n = fh.read().count(b"_WGM8")
-        if n:
-            offenders.append((os.path.basename(path), n))
-    if offenders:
-        for name, n in offenders[:5]:
-            print(f"  {n:4d}  {name}")
-        total = sum(n for _, n in offenders)
-        fail(f"{total} WGM8 kernels across {len(offenders)} gfx803 library files -- "
-             "these miscompute silently on this arch")
-    print(f"checked {len(glob.glob(os.path.join(libdir, '*gfx803*')))} gfx803 library files, no WGM8 kernels")
+                 "rocBLAS reports success regardless. tools/correctness-suite/wgm_sweep "
+                 "forces every rocBLAS solution against a CPU reference and names the "
+                 "wrong one.")
 
     step("MIOpen convolution (torch)")
     # gfx803 has no .kdb tuning DB here. Expect slow, and not wrong or crashing.
