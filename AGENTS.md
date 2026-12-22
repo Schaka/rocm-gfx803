@@ -247,8 +247,8 @@ its wheel. See the `targets=` case in
 tag. `final`'s own contexts pull the `-wheels` tag for all five. migraphx,
 rocr-clr, miopen, and rocsolver still publish only their normal image. `final`
 reads a large fraction of migraphx's `/opt/rocm`. The other three already
-publish an image close in size to what `final` copies out of it. rocsparse and
-llvm need no second image. Nothing builds from either one, so the one image
+publish an image close in size to what `final` copies out of it. rocsparse, rccl
+and llvm need no second image. Nothing builds from any of them, so the one image
 that each publishes comes from a `FROM scratch` stage that holds only the files
 that downstream stages read.
 
