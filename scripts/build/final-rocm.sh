@@ -93,6 +93,21 @@ fi
 rm -f /tmp/rocsparse_fatbin.bin
 echo "OK: rocSPARSE at $resolved carries $ROCM_ARCH code."
 
+resolved="$(readlink -f /opt/rocm/lib/librccl.so)"
+if [ -z "$resolved" ] || [ ! -f "$resolved" ]; then
+    echo "FATAL: /opt/rocm/lib/librccl.so does not resolve to a real file." >&2
+    exit 1
+fi
+objcopy -O binary --only-section=.hip_fatbin "$resolved" /tmp/rccl_fatbin.bin
+if ! grep -aq "amdgcn-amd-amdhsa--$ROCM_ARCH" /tmp/rccl_fatbin.bin; then
+    rm -f /tmp/rccl_fatbin.bin
+    echo "FATAL: $resolved's .hip_fatbin has no $ROCM_ARCH code object." >&2
+    echo "       The rccl image wired into this build does not carry the gfx803 build." >&2
+    exit 1
+fi
+rm -f /tmp/rccl_fatbin.bin
+echo "OK: RCCL at $resolved carries $ROCM_ARCH code."
+
 # The code generator and ockl.bc arrive through python-base, but migraphx's
 # whole /opt/rocm lies over it here, so the copy that this image ships is the one
 # that migraphx inherited. Make sure that it is the patched one.

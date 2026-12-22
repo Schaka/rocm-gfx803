@@ -28,6 +28,7 @@ RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
 COPY --from=miopen /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsolver /opt/rocm/${ROCM_CORE}/lib/librocsolver.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsparse /opt/rocm/${ROCM_CORE}/lib/librocsparse.so.* /opt/rocm/${ROCM_CORE}/lib/
+COPY --from=rccl /opt/rocm/${ROCM_CORE}/lib/librccl.so.* /opt/rocm/${ROCM_CORE}/lib/
 
 # The untouched base image's MIOpen, kept only as a size reference for the check.
 COPY --from=python-base /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /tmp/miopen-stock-ref/

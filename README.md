@@ -50,7 +50,7 @@ release branch, with triton at the exact commit that branch pins. ORT is
 ROCm 10.x (this repo's root) is the only line, under active development. The
 image carries the whole ROCm 10.x stack, at the release that `ROCM_VERSION` in
 `docker-bake.hcl` names, built from source: ROCr and the CLR runtime, rocBLAS,
-MIOpen, rocSOLVER, rocSPARSE, MIGraphX, PyTorch, ONNX Runtime and Triton. The
+MIOpen, rocSOLVER, rocSPARSE, RCCL, MIGraphX, PyTorch, ONNX Runtime and Triton. The
 base image's AMDGPU code generator, comgr and `ockl.bc` are rebuilt with gfx8
 patches, and every component compiles its gfx803 code with them. The gfx803 vLLM
 fork is installed beside them. Everything is on its default path, and the
@@ -154,6 +154,38 @@ error. `supported_dtypes` omits bf16 on this arch, so `dtype="auto"` warns and
 falls back to fp16, and an explicit `--dtype bfloat16` fails with a message
 pointing at `--dtype=half`.
 
+### Two or more cards
+
+`torch.distributed` with the `nccl` backend uses RCCL to move data between
+cards. AMD ships no RCCL kernels for gfx803, so the image carries an RCCL that is
+built from source with them (`docker/rccl.Dockerfile`). With AMD's own library, a
+process group can start, but its first collective between two cards fails.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE. To test it, pass two cards to the
+container, save this as `two_cards.py`, and run
+`torchrun --nproc_per_node=2 two_cards.py`:
+
+```python
+import torch, torch.distributed as dist
+
+dist.init_process_group("nccl")
+rank, world = dist.get_rank(), dist.get_world_size()
+torch.cuda.set_device(rank)
+for n in (1, 1000, 1 << 16, 1 << 20, 1 << 24):
+    base = torch.arange(n, device="cuda", dtype=torch.float32) % 1000
+    x = base * (rank + 1)
+    dist.all_reduce(x)
+    assert torch.equal(x, base * (world * (world + 1) // 2)), ("all_reduce", n)
+    parts = [torch.empty_like(base) for _ in range(world)]
+    dist.all_gather(parts, base + rank)
+    assert all(torch.equal(p, base + r) for r, p in enumerate(parts)), ("all_gather", n)
+print(f"rank {rank}: OK")
+dist.destroy_process_group()
+```
+
+Each rank must print `OK`. The sizes go from one element to 64 MiB, because RCCL
+picks a different protocol for small and large messages.
+
 ## Component images, pins, and line provenance
 
 A component target either builds from source or consumes a published
@@ -248,7 +280,7 @@ TENSOR_TOPK_OPT_LEVEL=-O0 docker buildx bake final
 ```
 
 Every component (ROCR-Runtime and CLR, rocBLAS, MIOpen, rocSOLVER, rocSPARSE,
-MIGraphX, PyTorch, torchvision, torchaudio, ONNX Runtime) is compiled from
+RCCL, MIGraphX, PyTorch, torchvision, torchaudio, ONNX Runtime) is compiled from
 source. There is no prebuilt gfx803 wheel anywhere upstream. The mainline repo's
 newer architectures sometimes have one, and a published wheel replaces a
 recompile there. CI keeps the same rule here. It publishes each component as its
