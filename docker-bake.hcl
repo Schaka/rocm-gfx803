@@ -248,7 +248,9 @@ function "pkg" {
 
 function "pr_suffix" {
   params = [component]
-  result = PR_NUMBER != "" && contains(split(",", PR_COMPONENTS), component) ? "-pr${PR_NUMBER}" : ""
+  # This branch compiles nothing. It assembles the images that the test builds of
+  # PR 17 and PR 18 published, so each component names the PR that built it.
+  result = contains(["pytorch", "torchvision", "torchaudio", "vllm"], component) ? "-pr17" : component == "rccl" ? "-pr18" : ""
 }
 
 function "image" {
