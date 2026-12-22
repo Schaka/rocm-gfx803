@@ -139,6 +139,17 @@ current 10.x pin. Measured on the box with `qwen35_2b_bench_v3.py`: EXIT=0, pref
 `patches/rocm-systems/d2h-null-dsthost.patch`, each of which states the fault it
 removes in its own header.
 
+The final image sets `TORCH_DIST_USE_NCCL2=0`. Without it, PyTorch 2.15 creates
+an RCCL communicator for every process group at once, and each one takes about
+1 GiB of VRAM. vLLM opens about six groups before it measures free memory, so on
+an 8 GB card it stops with `Free memory on device cuda:0 (1.67/8.0 GiB)`. With
+it, a group creates its communicator at its first collective, and a one-GPU run
+does not reach one before that measurement. A torch 2.15 install outside the
+image needs the same variable. This setting is NOT YET RE-VERIFIED ON REAL
+HARDWARE. To check it, compare `torch.cuda.mem_get_info(0)` before and after
+`init_process_group("nccl")` with `world_size=1`: the free value must stay about
+the same.
+
 The published `latest-gfx803` image carries that fork too: `final` installs the
 wheel and the three compiled gfx803 kernels into `/opt/venv`, so running vLLM
 needs no box-native install. What it does need is
