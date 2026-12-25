@@ -145,10 +145,11 @@ an RCCL communicator for every process group at once, and each one takes about
 an 8 GB card it stops with `Free memory on device cuda:0 (1.67/8.0 GiB)`. With
 it, a group creates its communicator at its first collective, and a one-GPU run
 does not reach one before that measurement. A torch 2.15 install outside the
-image needs the same variable. This setting is NOT YET RE-VERIFIED ON REAL
-HARDWARE. To check it, compare `torch.cuda.mem_get_info(0)` before and after
-`init_process_group("nccl")` with `world_size=1`: the free value must stay about
-the same.
+image needs the same variable. Measured on one RX 570 8 GB (2026-12-24): free
+VRAM stays at 8178 MiB through `init_process_group("nccl")` and six
+`new_group([0])` calls, and Qwen3-0.6B fp16 starts at
+`gpu_memory_utilization=0.7` with a 2.2 GiB KV cache. To check another setup,
+compare `torch.cuda.mem_get_info(0)` before and after those calls.
 
 The published `latest-gfx803` image carries that fork too: `final` installs the
 wheel and the three compiled gfx803 kernels into `/opt/venv`, so running vLLM
