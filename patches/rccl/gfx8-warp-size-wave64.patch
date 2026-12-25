@@ -1,0 +1,51 @@
+Build RCCL's GPU kernels for gfx8 with a wave size of 64.
+
+WHY
+---
+A wave is the group of threads that one SIMD unit runs together. gfx8 always
+runs waves of 64 threads. RCCL's headers set WARP_SIZE to 64 only for gfx9 and
+to 32 for everything else, so the gfx8 kernels are compiled for a wave size that
+the GPU does not have. The host side asks the HIP runtime and gets 64.
+
+ncclSendRecv divides its threads between sending and receiving by counting the
+lanes of a wave. With WARP_SIZE 32, the lane numbers 0 to 31 occur twice in one
+wave, so every count is doubled. In a kernel with 256 threads that has one send
+and one receive, all 256 threads send and none receives, so the exchange never
+ends. Collectives start only half of the threads that the host planned for them.
+
+WHAT
+----
+device.h and nccl_device/coop.h treat gfx8 like gfx9.
+
+To check it on two cards, run the two-card test from README.md. It contains an
+exchange in which both ranks send and receive at the same time.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE for the send/receive exchange. all_reduce
+and all_gather return correct data on two RX 570 with this patch.
+
+diff --git a/projects/rccl/src/include/device.h b/projects/rccl/src/include/device.h
+index cf786de..7038d3c 100644
+--- a/projects/rccl/src/include/device.h
++++ b/projects/rccl/src/include/device.h
+@@ -146,7 +146,7 @@ static_assert(sizeof(union ncclLLFifoLine) == 16, "ncclLLFifoLine must stay 16 b
+ static_assert(alignof(union ncclLLFifoLine) == 16, "ncclLLFifoLine must stay 16-byte aligned");
+ 
+ #if __HIP_DEVICE_COMPILE__
+-#if defined(__GFX9__)
++#if defined(__GFX8__) || defined(__GFX9__)
+ #define WARP_SIZE 64
+ #else
+ #define WARP_SIZE 32
+diff --git a/projects/rccl/src/include/nccl_device/coop.h b/projects/rccl/src/include/nccl_device/coop.h
+index 7762e7b..9755b42 100644
+--- a/projects/rccl/src/include/nccl_device/coop.h
++++ b/projects/rccl/src/include/nccl_device/coop.h
+@@ -17,7 +17,7 @@
+ //   void Coop::sync();
+ 
+ #if defined(__HIP_DEVICE_COMPILE__)
+-#if defined(__GFX9__)
++#if defined(__GFX8__) || defined(__GFX9__)
+ #define WARP_SIZE 64
+ #else
+ #define WARP_SIZE 32

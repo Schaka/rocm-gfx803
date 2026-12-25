@@ -30,7 +30,8 @@ for p in \
     gfx8-no-image-support \
     gfx8-sdma-blit \
     gfx803-tc-invalidate-acquire-mem \
-    paged-host-mem-private
+    paged-host-mem-private \
+    userptr-coherent-aperture
 do
     sh "/patches/rocm-systems/${p}.sh" "$SRC"
 done
@@ -64,31 +65,33 @@ make -C "$clr_build" -j"$jobs"
 make -C "$clr_build" install
 rm -rf "$clr_build"
 
-# Collapse each HIP runtime library family to exactly one real file. The suffix
+# Collapse each runtime library family to exactly one real file. The suffix
 # that `make install` writes comes from the build id: a commit hash under CI, the
 # literal -0000000 on a machine that supplies none, which is also what the base
 # image's own stock files are called. So the name cannot identify our file later
 # on. It can identify it here, where the freshest mtime is proof of what this
 # install just wrote.
 cd /opt/rocm/lib
-for n in libamdhip64 libhiprtc libhiprtc-builtins; do
-    ours="$(find . -maxdepth 1 -name "${n}.so.7.*" -type f -printf '%T@ %f\n' | sort -rn | head -1 | cut -d' ' -f2)"
+for lib in libamdhip64:7 libhiprtc:7 libhiprtc-builtins:7 libhsa-runtime64:1; do
+    n="${lib%:*}"
+    major="${lib#*:}"
+    ours="$(find . -maxdepth 1 -name "${n}.so.${major}.*" -type f -printf '%T@ %f\n' | sort -rn | head -1 | cut -d' ' -f2)"
     if [ -z "$ours" ]; then
-        echo "FATAL: no real ${n}.so.7.* file after install." >&2
+        echo "FATAL: no real ${n}.so.${major}.* file after install." >&2
         exit 1
     fi
     mv "$ours" "/tmp/${n}.keep"
-    rm -f "${n}.so" "${n}.so.7" ${n}.so.7.*
+    rm -f "${n}.so" "${n}.so.${major}" ${n}.so.${major}.*
     mv "/tmp/${n}.keep" "./${ours}"
-    ln -sf "${ours}" "${n}.so.7"
-    ln -sf "${n}.so.7" "${n}.so"
+    ln -sf "${ours}" "${n}.so.${major}"
+    ln -sf "${n}.so.${major}" "${n}.so"
     echo "single ${n} build: ${ours}"
 done
 
 # Both markers are strings the patches add. Their absence means the build linked
 # the stock libraries back over ours.
-if strings /opt/rocm/lib/libhsa-runtime64.so* 2>/dev/null | grep -q "deprecated doorbell type"; then
-    echo "FATAL: installed libhsa-runtime64.so still throws on DoorbellType != 2." >&2
+if ! strings "$(readlink -f /opt/rocm/lib/libhsa-runtime64.so)" 2>/dev/null | grep -q "deferred BO free failed"; then
+    echo "FATAL: active libhsa-runtime64.so does not carry the libhsakmt patches." >&2
     exit 1
 fi
 if ! strings "$(readlink -f /opt/rocm/lib/libamdhip64.so)" 2>/dev/null | grep -q "Image extension queries failed"; then

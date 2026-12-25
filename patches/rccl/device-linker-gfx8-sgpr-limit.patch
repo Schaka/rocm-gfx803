@@ -1,0 +1,46 @@
+Give RCCL's device linker the scalar register limit of gfx8.
+
+RCCL compiles every GPU kernel to assembly on its own, and its device linker
+then joins the results. For each kernel it writes the number of scalar registers
+(SGPRs) that the kernel needs, capped at the number that the GPU can address. It
+takes that cap from a table with one entry per GPU generation, and the table
+starts at generation 9. Without this patch, a build for gfx803 compiles all of
+its kernels and then stops in the link step:
+
+  Unknown SGPR limit for generation gfx8xx (target 'gfx803')
+
+gfx8 can address 102 SGPRs, the same number as gfx9. LLVM uses the same value in
+getAddressableNumSGPRs (llvm/lib/TargetParser/AMDGPUTargetParser.cpp). The
+lower limit of 96 that LLVM applies to some gfx8 chips is for the SGPR
+initialization bug of gfx802, which gfx803 does not have.
+
+The table exists twice, in rccl-device-compile, which the build runs, and in the
+standalone asm_extract/patch_dispatcher.py. This patch changes both.
+
+To reproduce the failure, configure RCCL with -DGPU_TARGETS=gfx803 and build the
+target rccl.
+
+Verified on two RX 570: all_reduce and all_gather between the cards return
+correct data for 1 to 2^24 elements.
+
+--- a/projects/rccl/tools/rccl-device-compile
++++ b/projects/rccl/tools/rccl-device-compile
+@@ -220,7 +220,7 @@
+     max_vals['accum_offset'] = accum_offset
+     max_vals['next_free_vgpr'] = next_free_vgpr
+ 
+-    _MAX_NUMBERED_SGPR = {9: 102, 10: 106, 11: 106, 12: 106}
++    _MAX_NUMBERED_SGPR = {8: 102, 9: 102, 10: 106, 11: 106, 12: 106}
+     gen = _gfx_generation(gpu_target)
+     if gen not in _MAX_NUMBERED_SGPR:
+         raise RuntimeError(f"Unknown SGPR limit for generation gfx{gen}xx (target '{gpu_target}')")
+--- a/projects/rccl/tools/asm_extract/patch_dispatcher.py
++++ b/projects/rccl/tools/asm_extract/patch_dispatcher.py
+@@ -23,6 +23,7 @@
+ # GFX9 has 104 physical SGPRs with s[102:103] reserved for VCC -> 102 addressable.
+ # GFX10+ has 108 physical SGPRs with s[106:107] reserved for VCC -> 106 addressable.
+ _MAX_NUMBERED_SGPR = {
++    8:  102,
+     9:  102,
+     10: 106,
+     11: 106,

@@ -39,6 +39,10 @@ on:
         required: false
         type: boolean
         default: false
+      with-rccl-image:
+        required: false
+        type: boolean
+        default: false
       with-migraphx-image:
         required: false
         type: boolean
@@ -135,6 +139,7 @@ jobs:
           WITH_MIOPEN_IMAGE: ${{ inputs.with-miopen-image }}
           WITH_ROCSOLVER_IMAGE: ${{ inputs.with-rocsolver-image }}
           WITH_ROCSPARSE_IMAGE: ${{ inputs.with-rocsparse-image }}
+          WITH_RCCL_IMAGE: ${{ inputs.with-rccl-image }}
           WITH_MIGRAPHX_IMAGE: ${{ inputs.with-migraphx-image }}
           WITH_PYTORCH_IMAGE: ${{ inputs.with-pytorch-image }}
           WITH_TORCHVISION_IMAGE: ${{ inputs.with-torchvision-image }}

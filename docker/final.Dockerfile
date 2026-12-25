@@ -28,6 +28,7 @@ RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
 COPY --from=miopen /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsolver /opt/rocm/${ROCM_CORE}/lib/librocsolver.so.* /opt/rocm/${ROCM_CORE}/lib/
 COPY --from=rocsparse /opt/rocm/${ROCM_CORE}/lib/librocsparse.so.* /opt/rocm/${ROCM_CORE}/lib/
+COPY --from=rccl /opt/rocm/${ROCM_CORE}/lib/librccl.so.* /opt/rocm/${ROCM_CORE}/lib/
 
 # The untouched base image's MIOpen, kept only as a size reference for the check.
 COPY --from=python-base /opt/rocm/${ROCM_CORE}/lib/libMIOpen.so.* /tmp/miopen-stock-ref/
@@ -93,8 +94,11 @@ RUN uv venv $VIRTUAL_ENV --python 3.12 --seed
 
 COPY --from=ort /onnxruntime/dist/*.whl /tmp/ort/
 COPY --from=pytorch /wheels/*.whl /tmp/torch/
-COPY --from=torchvision /wheels/*.whl /tmp/torch/
-COPY --from=torchaudio /wheels/*.whl /tmp/torch/
+# torchvision and torchaudio build on top of the pytorch image, so an image of
+# theirs can also hold the torch wheel it was built against. That wheel has the
+# same file name as the current one and would overwrite it here.
+COPY --from=torchvision /wheels/torchvision-*.whl /tmp/torch/
+COPY --from=torchaudio /wheels/torchaudio-*.whl /tmp/torch/
 COPY --from=triton /wheels/*.whl /tmp/triton/
 
 RUN --mount=type=bind,source=scripts/build/final-wheels.sh,target=/scripts/build/final-wheels.sh \

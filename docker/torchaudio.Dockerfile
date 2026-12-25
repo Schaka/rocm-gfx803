@@ -38,4 +38,6 @@ RUN --mount=type=bind,source=scripts/gfx803-line.sh,target=/gfx803-line \
 
 # See pytorch.Dockerfile's own "wheels" stage for why this split exists.
 FROM scratch AS wheels
-COPY --from=builder /wheels /wheels
+# The builder inherits the torch wheel from the pytorch image, so /wheels holds
+# more than this component's own wheel.
+COPY --from=builder /wheels/torchaudio-*.whl /wheels/

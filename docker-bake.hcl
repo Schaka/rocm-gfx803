@@ -44,6 +44,7 @@ variable "PACKAGES" {
     miopen      = "rocm-miopen-builder"
     rocsolver   = "rocm-rocsolver-builder"
     rocsparse   = "rocm-rocsparse-builder"
+    rccl        = "rocm-rccl-builder"
     llvm        = "rocm-llvm-builder"
     migraphx    = "rocm-migraphx-builder"
     pytorch     = "rocm-migraphx-torch-builder"
@@ -227,6 +228,7 @@ variable "WITH_ROCBLAS_IMAGE"     { default = "false" }
 variable "WITH_MIOPEN_IMAGE"      { default = "false" }
 variable "WITH_ROCSOLVER_IMAGE"   { default = "false" }
 variable "WITH_ROCSPARSE_IMAGE"   { default = "false" }
+variable "WITH_RCCL_IMAGE"        { default = "false" }
 variable "WITH_MIGRAPHX_IMAGE"    { default = "false" }
 variable "WITH_PYTORCH_IMAGE"     { default = "false" }
 variable "WITH_TORCHVISION_IMAGE" { default = "false" }
@@ -507,6 +509,25 @@ target "rocsparse" {
   cache-to   = cache_to("rocsparse")
 }
 
+# The image it publishes holds only the library and the line marker. See
+# docker/rccl.Dockerfile.
+target "rccl" {
+  inherits   = ["_stamped"]
+  dockerfile = "docker/rccl.Dockerfile"
+  contexts   = { python-base = "target:python-base" }
+  args = {
+    ROCM_CORE            = rocm_core()
+    ROCM_SYSTEMS_REF     = ROCM_SYSTEMS_REF
+    ROCM_SYSTEMS_SHA     = ROCM_SYSTEMS_SHA
+    ROCM_ARCH            = ROCM_ARCH
+    BUILD_PARALLEL_LEVEL = BUILD_PARALLEL_LEVEL
+  }
+  labels     = labels("rccl")
+  tags       = [image("rccl")]
+  cache-from = cache_from("rccl")
+  cache-to   = cache_to("rccl")
+}
+
 # Never published and never cached: one hipcc call that final always runs against
 # the tree it was built from.
 target "sgemm-shim" {
@@ -734,6 +755,7 @@ target "final" {
     miopen      = ctx("miopen", WITH_MIOPEN_IMAGE)
     rocsolver   = ctx("rocsolver", WITH_ROCSOLVER_IMAGE)
     rocsparse   = ctx("rocsparse", WITH_ROCSPARSE_IMAGE)
+    rccl        = ctx("rccl", WITH_RCCL_IMAGE)
     sgemm-shim  = "target:sgemm-shim"
     migraphx    = ctx("migraphx", WITH_MIGRAPHX_IMAGE)
     # These six take the trimmed "-wheels" companion, not the full build image:

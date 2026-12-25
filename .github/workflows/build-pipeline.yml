@@ -10,6 +10,7 @@ name: Build gfx803 (ROCm 10.x)
 #         │            └─ miopen ────────────────┼─ migraphx ─┬─ pytorch ─┬─ torchvision ─┐
 #         ├─ rocsparse ──────────────────────────┘            │           ├─ torchaudio ──┤
 #         │                                                   └─ ort ──────┼── vllm ───────┤
+#         ├─ rccl ─────────────────────────────────────────────────────────────────────────┤
 #         └─ triton ───────────────────────────────────────────────────────────────────────┴─ final
 #
 # llvm rebuilds the base image's AMDGPU code generator, comgr and ockl.bc with the
@@ -20,7 +21,8 @@ name: Build gfx803 (ROCm 10.x)
 # links rocBLAS and MIOpen for real, not through a runtime dlopen, so it needs
 # both images at build time, and it carries rocSOLVER forward for everything
 # downstream. rocsparse needs nothing from rocr-clr, so it builds as soon as
-# llvm publishes, and it publishes only its library. pytorch and ort are independent of each other. vllm needs
+# llvm publishes, and it publishes only its library. rccl does the same, and
+# only final reads it. pytorch and ort are independent of each other. vllm needs
 # only pytorch's wheel and python-base's ROCm, so it starts as soon as pytorch
 # finishes, in parallel with torchvision, torchaudio and ort, rather than
 # waiting on the rest of the torch chain. triton links no ROCm library at build
@@ -68,6 +70,11 @@ on:
         default: true
       build-rocsparse:
         description: 'Build rocSPARSE'
+        type: boolean
+        required: false
+        default: true
+      build-rccl:
+        description: 'Build RCCL'
         type: boolean
         required: false
         default: true
@@ -215,6 +222,19 @@ jobs:
       no-cache: ${{ inputs.no-cache }}
       debug: ${{ inputs.debug }}
 
+  rccl:
+    needs: llvm
+    if: ${{ !cancelled() && inputs.build-rccl && (needs.llvm.result == 'success' || (needs.llvm.result == 'skipped' && !inputs.build-llvm)) }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/build-component.yml
+    secrets: inherit
+    with:
+      component: rccl
+      no-cache: ${{ inputs.no-cache }}
+      debug: ${{ inputs.debug }}
+
   migraphx:
     needs: [rocblas, miopen, rocsolver, rocsparse]
     if: ${{ !cancelled() && inputs.build-migraphx
@@ -337,7 +357,7 @@ jobs:
   # Every input arrives as a published image, so this job pulls images and
   # installs wheels and compiles nothing beyond the one-file SGEMM shim.
   final:
-    needs: [llvm, rocr-clr, rocblas, miopen, rocsolver, rocsparse, migraphx, pytorch, torchvision, torchaudio, ort, triton, vllm]
+    needs: [llvm, rocr-clr, rocblas, miopen, rocsolver, rocsparse, rccl, migraphx, pytorch, torchvision, torchaudio, ort, triton, vllm]
     if: ${{ !cancelled()
       && (needs.llvm.result == 'success' || (needs.llvm.result == 'skipped' && !inputs.build-llvm))
       && (needs.rocr-clr.result == 'success' || (needs.rocr-clr.result == 'skipped' && !inputs.build-rocr-clr))
@@ -345,6 +365,7 @@ jobs:
       && (needs.miopen.result == 'success' || (needs.miopen.result == 'skipped' && !inputs.build-miopen))
       && (needs.rocsolver.result == 'success' || (needs.rocsolver.result == 'skipped' && !inputs.build-rocsolver))
       && (needs.rocsparse.result == 'success' || (needs.rocsparse.result == 'skipped' && !inputs.build-rocsparse))
+      && (needs.rccl.result == 'success' || (needs.rccl.result == 'skipped' && !inputs.build-rccl))
       && (needs.migraphx.result == 'success' || (needs.migraphx.result == 'skipped' && !inputs.build-migraphx))
       && (needs.pytorch.result == 'success' || (needs.pytorch.result == 'skipped' && !inputs.build-pytorch))
       && (needs.torchvision.result == 'success' || (needs.torchvision.result == 'skipped' && !inputs.build-torchvision))
@@ -364,6 +385,7 @@ jobs:
       with-miopen-image: true
       with-rocsolver-image: true
       with-rocsparse-image: true
+      with-rccl-image: true
       with-migraphx-image: true
       with-triton-image: true
       with-vllm-image: true
