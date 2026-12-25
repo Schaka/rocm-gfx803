@@ -30,7 +30,8 @@ for p in \
     gfx8-no-image-support \
     gfx8-sdma-blit \
     gfx803-tc-invalidate-acquire-mem \
-    paged-host-mem-private
+    paged-host-mem-private \
+    userptr-coherent-aperture
 do
     sh "/patches/rocm-systems/${p}.sh" "$SRC"
 done

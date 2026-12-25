@@ -48,6 +48,12 @@ WHAT
   their areas to the free-list and drops the objects. That happens inside
   the free call that pushed the FIFO over its bound, so the teardown runs
   while the GPU is busy.
+- A parked registration of host memory loses its host pointer. A lookup by
+  that pointer would otherwise return the parked object to a new registration
+  of the same range, and the FIFO would then free its BO while the new
+  registration is in use. The GPU access after that faults.
+- fmm_clear_aperture(), which a forked child runs, empties the FIFO. The
+  entries point to objects that the same function frees.
 - Three kinds of object are released at once instead of parked:
   * Scratch backing. fmm_release_scratch() loops until the scratch
     aperture's tree is empty, so a parked object would make it spin
@@ -88,7 +94,7 @@ times in an image built from the commit above. No wrong sums are expected;
 ReduceSum_apex_matrix_large is the case that fails without this patch.
 
 diff --git a/projects/rocr-runtime/libhsakmt/src/fmm.c b/projects/rocr-runtime/libhsakmt/src/fmm.c
-index 3044b38dc0..642580b58a 100644
+index 3044b38..936c0e2 100644
 --- a/projects/rocr-runtime/libhsakmt/src/fmm.c
 +++ b/projects/rocr-runtime/libhsakmt/src/fmm.c
 @@ -66,7 +66,11 @@
@@ -186,7 +192,47 @@ index 3044b38dc0..642580b58a 100644
  		object->node.key = rbtree_key((unsigned long)start, size);
  		object->user_node.key = rbtree_key(0, 0);
  #ifdef SANITIZER_AMDGPU
-@@ -1149,6 +1200,81 @@ static void *aperture_reserve_area(HsaKFDContext *ctx, manageable_aperture_t *ap
+@@ -581,6 +632,22 @@ static uint64_t userptr_page_extent(const vm_object_t *obj)
+ 	return uend - ustart;
+ }
+ 
++/* Make the object unreachable through its host pointer. */
++static void vm_forget_userptr(manageable_aperture_t *app, vm_object_t *object)
++{
++	if (!object->userptr)
++		return;
++
++	hsakmt_rbtree_delete(&app->user_tree, &object->user_node);
++	/* A stale bound only widens later scans. Drop it once nothing
++	 * is tracked so one large registration does not keep widening
++	 * them for the life of the process.
++	 */
++	if (app->user_tree.root == &app->user_tree.sentinel)
++		app->userptr_max_extent = 0;
++	object->userptr = NULL;
++}
++
+ static void vm_remove_object(manageable_aperture_t *app, vm_object_t *object)
+ {
+ 	/* Free allocations inside the object */
+@@ -599,15 +666,7 @@ static void vm_remove_object(manageable_aperture_t *app, vm_object_t *object)
+ 		free(object->mapped_node_id_array);
+ 
+ 	hsakmt_rbtree_delete(&app->tree, &object->node);
+-	if (object->userptr) {
+-		hsakmt_rbtree_delete(&app->user_tree, &object->user_node);
+-		/* A stale bound only widens later scans. Drop it once nothing
+-		 * is tracked so one large registration does not keep widening
+-		 * them for the life of the process.
+-		 */
+-		if (app->user_tree.root == &app->user_tree.sentinel)
+-			app->userptr_max_extent = 0;
+-	}
++	vm_forget_userptr(app, object);
+ 
+ 	free(object);
+ }
+@@ -1149,6 +1208,85 @@ static void *aperture_reserve_area(HsaKFDContext *ctx, manageable_aperture_t *ap
  	return mem;
  }
  
@@ -243,6 +289,10 @@ index 3044b38dc0..642580b58a 100644
 +		vm_remove_object(aperture, object);
 +		return;
 +	}
++	/* The FIFO frees this object's BO at a later time. A new registration of
++	 * the same host range must not find it.
++	 */
++	vm_forget_userptr(aperture, object);
 +	e->aperture = aperture;
 +	e->object = object;
 +	e->next = NULL;
@@ -268,7 +318,7 @@ index 3044b38dc0..642580b58a 100644
  /* returns 0 on success. Assumes, that fmm_mutex is locked on entry */
  static vm_object_t *aperture_allocate_object(manageable_aperture_t *app,
  					     void *new_address,
-@@ -3163,6 +3289,38 @@ static int __fmm_release_locked(HsaKFDContext *ctx,
+@@ -3163,6 +3301,38 @@ static int __fmm_release_locked(HsaKFDContext *ctx,
  			return 0;
  	}
  
@@ -307,8 +357,26 @@ index 3044b38dc0..642580b58a 100644
  	/* If memory is user memory and it's still GPU mapped, munmap
  	 * would cause an eviction. If the restore happens quickly
  	 * enough, restore would also fail with an error message. So
+@@ -5841,6 +6011,17 @@ static void fmm_clear_aperture(manageable_aperture_t *app)
+ 
+ 	pthread_mutex_init(&app->fmm_mutex, NULL);
+ 
++	/* The loop below frees the objects that these entries point to. */
++	while (app->deferred_head) {
++		struct deferred_release *e = app->deferred_head;
++
++		app->deferred_head = e->next;
++		free(e);
++	}
++	app->deferred_tail = NULL;
++	app->deferred_len = 0;
++	app->deferred_bytes = 0;
++
+ 	while ((n = rbtree_node_any(&app->tree, MID)))
+ 		vm_remove_object(app, vm_object_entry(n, 0));
+ 
 diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/util/flag.h b/projects/rocr-runtime/runtime/hsa-runtime/core/util/flag.h
-index dc528ec8c6..6826cdc83a 100644
+index dc528ec..6826cdc 100644
 --- a/projects/rocr-runtime/runtime/hsa-runtime/core/util/flag.h
 +++ b/projects/rocr-runtime/runtime/hsa-runtime/core/util/flag.h
 @@ -231,7 +231,10 @@ class Flag {

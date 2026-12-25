@@ -1,0 +1,117 @@
+ROCR-Runtime (libhsakmt): give registered host memory an uncached GPU address
+on gfx8 when it is registered as fine-grained.
+
+WHY
+---
+The page tables of gfx8 hold no memory type. The driver sets the L2 cache policy
+by address range: the default range is cached, and only the alternate range
+(SVM_COHERENT in fmm.c) bypasses L2. fmm_allocate_host_gpu() follows this and
+puts fine-grained allocations in the alternate range.
+fmm_register_user_memory() does not. It puts every registration in the default
+range, and the COHERENT flag that it passes to the kernel has no effect on gfx8.
+
+So hipHostRegister() returns a cached GPU address for memory that the caller
+expects to share with the CPU and other GPUs while a kernel runs. A GPU write
+can stay in L2 until the kernel ends. If two kernels on two cards wait for each
+other through such memory, neither one ends.
+
+RCCL does this. Two cards without fine-grained VRAM exchange data and flags
+through a /dev/shm segment that each process registers with hipHostRegister().
+
+WHAT
+----
+A registration without the CoarseGrain flag gets its GPU address from the
+alternate range. The lookup by host pointer searches both ranges, and the map
+call uses the range that holds the object.
+
+gfx9 and later do not change: without reserved ranges, both names point to the
+same one. The pinned buffers that CLR uses for copies do not change either,
+because CLR registers them as coarse-grained.
+
+NOT YET RE-VERIFIED ON REAL HARDWARE. The address choice, the lookup, the
+reference counts and the release were run against a stub of the kernel driver,
+with a 40-bit and a 47-bit GPU address space. To check it on two cards, run the
+two-card test from README.md. HSA_DISABLE_CACHE=1 makes the default range
+uncached too, so it shows without this patch whether L2 caching is the cause.
+---
+diff --git a/projects/rocr-runtime/libhsakmt/src/fmm.c b/projects/rocr-runtime/libhsakmt/src/fmm.c
+index 3ad765c..bdb256f 100644
+--- a/projects/rocr-runtime/libhsakmt/src/fmm.c
++++ b/projects/rocr-runtime/libhsakmt/src/fmm.c
+@@ -2385,6 +2385,26 @@ void hsakmt_fmm_print(HsaKFDContext *ctx, uint32_t gpu_id)
+  * object is found, this function returns with the
+  * (*out_aper)->fmm_mutex locked.
+  */
++/* GFX8 has no memory type in its page tables. Its L2 cache is bypassed by address
++ * range only, so coherent memory must have its GPU address in the alternate
++ * aperture. Without reserved apertures both names point to the same one.
++ */
++static manageable_aperture_t *userptr_aperture(struct hsa_kfd_fmm_context *fmm_ctx,
++					       HsaMemFlags flags)
++{
++	return flags.ui32.CoarseGrain ? fmm_ctx->svm.dgpu_aperture :
++					fmm_ctx->svm.dgpu_alt_aperture;
++}
++
++static manageable_aperture_t *userptr_object_aperture(struct hsa_kfd_fmm_context *fmm_ctx,
++						      const vm_object_t *obj)
++{
++	manageable_aperture_t *alt = fmm_ctx->svm.dgpu_alt_aperture;
++
++	return obj->start >= alt->base && obj->start <= alt->limit ?
++		alt : fmm_ctx->svm.dgpu_aperture;
++}
++
+ static vm_object_t *vm_find_object(struct hsa_kfd_fmm_context *fmm_ctx,
+ 				   const void *addr, uint64_t size,
+ 				   manageable_aperture_t **out_aper)
+@@ -2456,6 +2476,14 @@ static vm_object_t *vm_find_object(struct hsa_kfd_fmm_context *fmm_ctx,
+ 		}
+ 	}
+ 
++	if (!obj && userptr && aper != fmm_ctx->svm.dgpu_alt_aperture) {
++		pthread_mutex_unlock(&aper->fmm_mutex);
++		aper = fmm_ctx->svm.dgpu_alt_aperture;
++		pthread_mutex_lock(&aper->fmm_mutex);
++		obj = range ? vm_find_object_by_userptr_range(aper, addr) :
++			      vm_find_object_by_userptr(aper, addr, size);
++	}
++
+ no_svm:
+ 	if (!obj && !hsakmt_is_dgpu) {
+ 		/* On APUs try finding it in the CPUVM aperture */
+@@ -4838,8 +4866,6 @@ static HSAKMT_STATUS _fmm_map_to_gpu_userptr(HsaKFDContext *ctx,
+ 	HSAKMT_STATUS ret = HSAKMT_STATUS_SUCCESS;
+ 	struct hsa_kfd_fmm_context *fmm_ctx = ctx->fmm_context;
+ 
+-	aperture = fmm_ctx->svm.dgpu_aperture;
+-
+ 	/* Map and return the GPUVM address adjusted by the offset
+ 	 * from the start of the page
+ 	 */
+@@ -4875,6 +4901,7 @@ static HSAKMT_STATUS _fmm_map_to_gpu_userptr(HsaKFDContext *ctx,
+ 		}
+ 
+ 	} else if (object) {
++		aperture = userptr_object_aperture(fmm_ctx, object);
+ 		svm_addr = object->start;
+ 		ret = _fmm_map_to_gpu(ctx, aperture, svm_addr, object->size, object, NULL, 0);
+ 	} else {
+@@ -5230,7 +5257,7 @@ static HSAKMT_STATUS fmm_register_user_memory(HsaKFDContext *ctx,
+ 	HSAuint32 gpu_id;
+ 	vm_object_t *obj, *exist_obj;
+ 	struct hsa_kfd_fmm_context *fmm_ctx = ctx->fmm_context;
+-	manageable_aperture_t *aperture = fmm_ctx->svm.dgpu_aperture;
++	manageable_aperture_t *aperture = userptr_aperture(fmm_ctx, flags);
+ 	/* Find first GPU for creating the userptr BO */
+ 	if (!fmm_ctx->first_gpu_mem)
+ 		return HSAKMT_STATUS_ERROR;
+@@ -5324,7 +5351,7 @@ HSAKMT_STATUS hsakmt_fmm_register_memory(HsaKFDContext *ctx,
+ 			return ret;
+ 		if (gpu_id_array_size == 0)
+ 			return HSAKMT_STATUS_SUCCESS;
+-		aperture = fmm_ctx->svm.dgpu_aperture;
++		aperture = userptr_object_aperture(fmm_ctx, object);
+ 		pthread_mutex_lock(&aperture->fmm_mutex);
+ 		/* fall through for registered device ID array setup */
+ 	} else if (object->userptr) {
