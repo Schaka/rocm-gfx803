@@ -8,6 +8,7 @@ PATCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATCH="$PATCH_DIR/gfx803-topk-sort-fallback.patch"
 TARGET="$SRC/aten/src/ATen/native/cuda/TensorTopK.cpp"
 MARKER="GFX803_TOPK_SORT_FALLBACK_PATCH"
+CHUNK_MARKER="GFX803_TOPK_SORT_CHUNK_PATCH"
 
 if [[ -z "$SRC" || ! -f "$TARGET" ]]; then
     echo "usage: $0 /path/to/pytorch" >&2
@@ -15,11 +16,12 @@ if [[ -z "$SRC" || ! -f "$TARGET" ]]; then
 fi
 
 if grep -q "$MARKER" "$TARGET"; then
-    # Existing source must include both the exact architecture helper and the
-    # selected sort branch; a marker alone cannot admit a partial edit.
+    # Existing source must include the exact architecture helper, the selected
+    # sort branch and the bounded sort; one marker cannot admit a partial edit.
     grep -Fq 'getCUDAHooks().isGPUArch({"gfx803"})' "$TARGET" &&
-    grep -Fq 'return true;' "$TARGET" || {
-        echo "FATAL: TopK marker exists without required architecture dispatch" >&2
+    grep -Fq 'return true;' "$TARGET" &&
+    grep -q "$CHUNK_MARKER" "$TARGET" || {
+        echo "FATAL: TopK marker exists without the architecture dispatch or the bounded sort" >&2
         exit 1
     }
     echo "gfx803 TopK patch already present; verified"
@@ -29,6 +31,7 @@ fi
 patch -p1 -d "$SRC" --batch --fuzz=0 < "$PATCH"
 
 grep -q "$MARKER" "$TARGET" &&
+grep -q "$CHUNK_MARKER" "$TARGET" &&
 grep -Fq 'getCUDAHooks().isGPUArch({"gfx803"})' "$TARGET" || {
     echo "FATAL: patch returned success but verified markers are absent" >&2
     exit 1
