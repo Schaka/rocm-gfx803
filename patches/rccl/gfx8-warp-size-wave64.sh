@@ -12,7 +12,7 @@ MARKER='#if defined(__GFX8__) || defined(__GFX9__)'
 [ -f "$PATCH" ] || { echo "FATAL: no patch file at $PATCH" >&2; exit 1; }
 [ -d "$SRC/.git" ] || { echo "FATAL: $SRC is not a git checkout" >&2; exit 1; }
 
-if grep -qF "$MARKER" "$INCLUDE/device.h"; then
+if grep -qF "$MARKER" "$INCLUDE/device.h" && grep -qF "$MARKER" "$INCLUDE/nccl_device/coop.h"; then
     echo "already patched, skipping"
     exit 0
 fi
