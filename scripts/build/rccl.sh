@@ -9,6 +9,7 @@ ARCH="${ROCM_ARCH:?ROCM_ARCH is required}"
 
 sh /patches/llvm/check-codegen.sh /opt/rocm/lib/llvm/bin/clang fixed
 sh /patches/rccl/device-linker-gfx8-sgpr-limit.sh "$SRC"
+sh /patches/rccl/gfx8-warp-size-wave64.sh "$SRC"
 
 jobs="$(resolve_build_jobs)"
 echo "RCCL build: arch $ARCH, $jobs parallel jobs"

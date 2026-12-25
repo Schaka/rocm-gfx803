@@ -191,6 +191,12 @@ for n in (1, 1000, 1 << 16, 1 << 20, 1 << 24):
     parts = [torch.empty_like(base) for _ in range(world)]
     dist.all_gather(parts, base + rank)
     assert all(torch.equal(p, base + r) for r, p in enumerate(parts)), ("all_gather", n)
+    got = torch.empty_like(base)
+    ops = [dist.P2POp(dist.isend, base + rank, (rank + 1) % world),
+           dist.P2POp(dist.irecv, got, (rank - 1) % world)]
+    for work in dist.batch_isend_irecv(ops):
+        work.wait()
+    assert torch.equal(got, base + (rank - 1) % world), ("send/recv", n)
 print(f"rank {rank}: OK")
 dist.destroy_process_group()
 ```
