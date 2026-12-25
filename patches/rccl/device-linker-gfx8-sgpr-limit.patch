@@ -20,8 +20,8 @@ standalone asm_extract/patch_dispatcher.py. This patch changes both.
 To reproduce the failure, configure RCCL with -DGPU_TARGETS=gfx803 and build the
 target rccl.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE. A successful build does not show that
-collectives between two cards return correct data.
+Verified on two RX 570: all_reduce and all_gather between the cards return
+correct data for 1 to 2^24 elements.
 
 --- a/projects/rccl/tools/rccl-device-compile
 +++ b/projects/rccl/tools/rccl-device-compile

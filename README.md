@@ -173,7 +173,9 @@ cards. AMD ships no RCCL kernels for gfx803, so the image carries an RCCL that i
 built from source with them (`docker/rccl.Dockerfile`). With AMD's own library, a
 process group can start, but its first collective between two cards fails.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE. To test it, pass two cards to the
+On two RX 570, `all_reduce` and `all_gather` return correct data, and vLLM runs
+with `tensor_parallel_size=2`. The send/receive exchange in the test below is
+NOT YET RE-VERIFIED ON REAL HARDWARE. To run the test, pass two cards to the
 container, save this as `two_cards.py`, and run
 `torchrun --nproc_per_node=2 two_cards.py`:
 

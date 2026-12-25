@@ -32,11 +32,15 @@ One case keeps a cached address: a fine-grained registration of a range that is
 already registered as coarse-grained, with the same address and size. libhsakmt
 then only counts the second registration.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE. The address choice, the lookup, the
-reference counts and the release were run against a stub of the kernel driver,
-with a 40-bit and a 47-bit GPU address space. To check it on two cards, run the
-two-card test from README.md. HSA_DISABLE_CACHE=1 makes the default range
-uncached too, so it shows without this patch whether L2 caching is the cause.
+Verified on two RX 570 together with patches/rccl/gfx8-warp-size-wave64.patch:
+without both patches, all_gather of one element between the cards hangs, and
+with both it returns correct data. The effect of this patch alone was not
+measured on hardware. HSA_DISABLE_CACHE=1 makes the default range uncached too,
+so it shows without this patch whether L2 caching is the cause of a hang.
+
+The address choice, the lookup, the reference counts and the release were also
+run against a stub of the kernel driver, with a 40-bit and a 47-bit GPU address
+space.
 ---
 diff --git a/projects/rocr-runtime/libhsakmt/src/fmm.c b/projects/rocr-runtime/libhsakmt/src/fmm.c
 index 31739e9..7945107 100644
