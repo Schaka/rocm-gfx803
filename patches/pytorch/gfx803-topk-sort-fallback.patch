@@ -1,7 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: gfx803 compatibility graph <noreply@example.invalid>
-Date: Sun, 9 Nov 2026 00:00:00 +0000
-Subject: [PATCH] ROCm: use existing sort-backed TopK path on gfx803
+ROCm: use the sort-backed TopK path on gfx803, in bounded pieces
 
 On an RX 580, both ROCm TensorTopK selection implementations fault for a
 float32 [2, 4], k=2 input:
@@ -9,23 +6,31 @@ float32 [2, 4], k=2 input:
 * WarpMergeSortTopK faults in the unmodified runtime.
 * sbtopk::gatherTopK faults after gfx803 is excluded from WarpMergeSort.
 
-PyTorch already provides a GPU sort-backed TopK implementation. On gfx803
-only, select that existing path before the size-based heuristic. Keep Boolean
-tensors on their existing route because ROCm sort does not support them.
+PyTorch already has a GPU sort-backed TopK implementation. On gfx803 only,
+should_use_sort selects it before the size-based heuristic. Boolean tensors
+keep their existing route, because ROCm sort does not support them.
 
-This preserves the torch.topk API but has different performance and its usual
-documented tie-index non-guarantee. RX 580 selected-shape semantic coverage
-is complete; larger-input performance and dispatch behavior require a
-separate patched/unpatched GPU benchmark before merge.
+topk_out_with_sort sorts the whole input, so it allocates a copy of the input
+plus an int64 index for every element, even for k=1. Upstream reaches it only
+for 1D inputs. On gfx803 every shape reaches it, and a batch of logits then
+needs far more memory than the result: for 640 rows of a 151936-token
+vocabulary the indices alone are 742 MiB, which runs an 8 GB card out of memory
+when vLLM computes prompt logprobs. An input above 8Mi elements is therefore
+sorted in pieces along its largest other dimension. Each piece needs about
+100 MiB for float32. A 1D input has no other dimension and is sorted whole.
+
+The order of indices for equal values is not guaranteed, as torch.topk
+documents.
+
+The dispatch to the sort is verified on an RX 580 for small shapes. The sort in
+pieces is NOT YET RE-VERIFIED ON REAL HARDWARE. To check it, compare
+torch.topk(x, 5) with torch.topk(x.cpu(), 5) for x = torch.randn(640, 151936,
+device="cuda"), and read torch.cuda.max_memory_allocated() around the call: the
+increase must stay far below 1 GiB.
 ---
- aten/src/ATen/native/cuda/TensorTopK.cpp | 7 +++++++
- 1 file changed, 7 insertions(+)
-
-diff --git a/aten/src/ATen/native/cuda/TensorTopK.cpp b/aten/src/ATen/native/cuda/TensorTopK.cpp
-index 2bfb69114ee..6d5e2d4b198 100644
 --- a/aten/src/ATen/native/cuda/TensorTopK.cpp
 +++ b/aten/src/ATen/native/cuda/TensorTopK.cpp
-@@ -1,6 +1,7 @@
+@@ -1,12 +1,15 @@
  #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
  #include <ATen/native/cuda/TensorTopK.h>
  
@@ -33,7 +38,49 @@ index 2bfb69114ee..6d5e2d4b198 100644
  #include <ATen/core/Tensor.h>
  #include <ATen/TensorMeta.h>
  #include <ATen/TensorUtils.h>
-@@ -34,7 +35,13 @@ bool should_use_sort(const Tensor& self, int64_t dim) {
+ #include <ATen/WrapDimUtils.h>
+ #include <ATen/native/cuda/Sort.h>
+ 
++#include <algorithm>
++
+ #ifndef AT_PER_OPERATOR_HEADERS
+ #include <ATen/Functions.h>
+ #include <ATen/NativeFunctions.h>
+@@ -25,6 +28,33 @@
+   const Tensor& values,
+   const Tensor& indices
+ ) {
++  // GFX803_TOPK_SORT_CHUNK_PATCH: the sort returns a full-size copy of self and
++  // an int64 index per element, whatever k is. Sorting in pieces along another
++  // dimension bounds that to about 100 MiB for float32.
++  constexpr int64_t kMaxSortElements = 8 * 1024 * 1024;
++  if (self.numel() > kMaxSortElements) {
++    int64_t split = -1;
++    for (int64_t d = 0; d < self.dim(); ++d) {
++      if (d != dim && self.size(d) > 1 &&
++          (split < 0 || self.size(d) > self.size(split))) {
++        split = d;
++      }
++    }
++    if (split >= 0) {
++      const int64_t size = self.size(split);
++      const int64_t step =
++          std::max<int64_t>(1, kMaxSortElements / (self.numel() / size));
++      for (int64_t start = 0; start < size; start += step) {
++        const int64_t length = std::min(step, size - start);
++        topk_out_with_sort(
++            self.narrow(split, start, length), k, dim, largest,
++            values.narrow(split, start, length),
++            indices.narrow(split, start, length));
++      }
++      return;
++    }
++  }
++
+   auto [sorted_values, sorted_indices] = at::cuda::sort(self, /* stable= */false, dim, largest);
+   values.copy_(sorted_values.narrow(dim, 0, k));
+   indices.copy_(sorted_indices.narrow(dim, 0, k));
+@@ -34,6 +64,12 @@
  #if defined(USE_ROCM)
    if (self.dtype() == kBool) return false; // Bool sort not supported in ROCm: https://github.com/pytorch/pytorch/issues/139972
  
@@ -46,4 +93,3 @@ index 2bfb69114ee..6d5e2d4b198 100644
    // Only use full sort for 1D contiguous large arrays
    if (self.numel() < 10000 || self.numel() != self.size(dim)) {
      return false;
-   }

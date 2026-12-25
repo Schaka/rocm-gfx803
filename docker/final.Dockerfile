@@ -75,6 +75,13 @@ ENV PYTORCH_ROCM_ARCH=${ROCM_ARCH}
 # hardware-tested ROCm 10.1 image chose.
 ENV MIOPEN_ENABLE_LGBM_SELECTOR=0
 
+# PyTorch 2.15 resolves the "nccl" backend to ProcessGroupNCCL2, which creates
+# an RCCL communicator as soon as a process group exists. One communicator
+# takes about 1 GiB of VRAM on an 8 GB Polaris card, and vLLM opens about six
+# groups before it measures free memory, even on one GPU. 0 selects
+# ProcessGroupNCCL, which creates the communicator at the first collective.
+ENV TORCH_DIST_USE_NCCL2=0
+
 # The vLLM ROCm platform plugin is gated on `import amdsmi`, and without it
 # vLLM resolves to UnspecifiedPlatform and fails with an error that names
 # nothing related to the cause. See tools/vllm-bench/env.sh for the same

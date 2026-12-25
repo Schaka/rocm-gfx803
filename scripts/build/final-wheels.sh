@@ -24,6 +24,20 @@ rm -rf /tmp/ort /tmp/torch /tmp/triton
 
 "$VENV/bin/python3" -c "import onnxruntime as ort; p=ort.get_available_providers(); print('ORT providers:', p); assert 'MIGraphXExecutionProvider' in p"
 "$VENV/bin/python3" -c "import torch; print('torch', torch.__version__, 'HIP built:', torch.version.hip)"
+# torch ignores an unknown environment variable, so a PyTorch bump that renames
+# TORCH_DIST_USE_NCCL2 would bring back about 1 GiB of VRAM per process group
+# with no error.
+"$VENV/bin/python3" - <<'EOF'
+from torch.distributed import distributed_c10d as c10d
+
+c10d.Backend._ensure_backend_registered("nccl")
+creator = c10d.Backend._plugins["NCCL"].creator_fn
+assert creator is c10d._create_nccl_process_group, (
+    f"the nccl backend resolves to {creator.__name__}, which creates an RCCL "
+    "communicator for every process group; TORCH_DIST_USE_NCCL2=0 had no effect"
+)
+print("nccl backend:", creator.__name__)
+EOF
 "$VENV/bin/python3" -c "import torchvision; print('torchvision', torchvision.__version__)"
 "$VENV/bin/python3" -c "import torchaudio; print('torchaudio', torchaudio.__version__)"
 "$VENV/bin/python3" -c "import migraphx; print('migraphx python module OK')"
