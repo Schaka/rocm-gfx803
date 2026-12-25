@@ -184,7 +184,7 @@ dist.init_process_group("nccl")
 rank, world = dist.get_rank(), dist.get_world_size()
 torch.cuda.set_device(rank)
 for n in (1, 1000, 1 << 16, 1 << 20, 1 << 24):
-    base = torch.arange(n, device="cuda", dtype=torch.float32) % 1000
+    base = torch.arange(n, device="cuda", dtype=torch.float32) % 1000 + 1
     x = base * (rank + 1)
     dist.all_reduce(x)
     assert torch.equal(x, base * (world * (world + 1) // 2)), ("all_reduce", n)
@@ -195,7 +195,9 @@ print(f"rank {rank}: OK")
 dist.destroy_process_group()
 ```
 
-Each rank must print `OK`. The sizes go from one element to 64 MiB, because RCCL
+Each rank must print `OK`. If it hangs, run it again with `HSA_DISABLE_CACHE=1`,
+which makes all GPU memory uncached. A pass with that setting only means that one
+card does not see what the other one wrote. The sizes go from one element to 64 MiB, because RCCL
 picks a different protocol for small and large messages.
 
 ## Component images, pins, and line provenance
