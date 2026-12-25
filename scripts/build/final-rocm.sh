@@ -21,16 +21,22 @@ fi
 # CI and "-0000000" locally, so a filename pattern cannot tell them apart and one
 # that assumes it can deletes the wrong file. Install from the rocr-clr image's
 # own lib directory instead, which holds exactly one real file per family.
-for n in libamdhip64 libhiprtc libhiprtc-builtins; do
-    ours="$(find /opt/rocm-clr-lib -maxdepth 1 -name "${n}.so.7.*" -type f | head -1)"
-    if [ -z "$ours" ]; then
-        echo "FATAL: $n is missing from the rocr-clr image." >&2
+#
+# libhsa-runtime64 comes from there for another reason. The tree above reached
+# this image through rocblas and migraphx, so it holds the runtime that was
+# current when those two were built.
+for lib in libamdhip64:7 libhiprtc:7 libhiprtc-builtins:7 libhsa-runtime64:1; do
+    n="${lib%:*}"
+    major="${lib#*:}"
+    ours="$(find /opt/rocm-clr-lib -maxdepth 1 -name "${n}.so.${major}.*" -type f)"
+    if [ "$(printf '%s\n' "$ours" | grep -c .)" -ne 1 ]; then
+        echo "FATAL: expected one real $n in the rocr-clr image, found: ${ours:-none}" >&2
         exit 1
     fi
-    rm -f "/opt/rocm/lib/${n}.so" "/opt/rocm/lib/${n}.so.7" "/opt/rocm/lib/${n}".so.7.*
+    rm -f "/opt/rocm/lib/${n}.so" "/opt/rocm/lib/${n}.so.${major}" "/opt/rocm/lib/${n}".so."${major}".*
     cp -a "$ours" "/opt/rocm/lib/$(basename "$ours")"
-    ln -sf "$(basename "$ours")" "/opt/rocm/lib/${n}.so.7"
-    ln -s "${n}.so.7" "/opt/rocm/lib/${n}.so"
+    ln -sf "$(basename "$ours")" "/opt/rocm/lib/${n}.so.${major}"
+    ln -s "${n}.so.${major}" "/opt/rocm/lib/${n}.so"
 done
 rm -rf /opt/rocm-clr-lib
 echo "/opt/rocm/lib" > /etc/ld.so.conf.d/rocm.conf
