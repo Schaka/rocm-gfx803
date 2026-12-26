@@ -67,26 +67,16 @@ What this patch changes, and what is proven:
     `svdvals`, `cholesky`, `solve`, `inv`, `eigh`, `slogdet`, `matrix_rank`,
     `pinv`, `lstsq`, `triangular_solve`, `norm('nuc')`). The stock stack SIGSEGVs
     on all 13.
-  * NOT yet proven to change a result: this constant. An ablation was run with two
-    libraries built from the same tree, one with this patch and one without (they
-    differ, md5 `c8bd09d4...` against `f4c4c5e0...`), over 39 checks: `qr`, `svd`,
-    `svdvals`, `norm('nuc')`, `matrix_rank`, `cond`, `eigh`, `cholesky`, `solve`,
-    `pinv`, `lstsq`, and batched `qr`, at n=128, 256, and 512, plus non-square and
-    rank-deficient inputs. Every line of output is identical between the two
-    libraries.
+  * The constant changes no result that we know of. Libraries built with and without
+    this patch give identical output for `qr`, `svd`, `svdvals`, `norm('nuc')`,
+    `matrix_rank`, `cond`, `eigh`, `cholesky`, `solve`, `pinv`, `lstsq` and batched
+    `qr`, at n=128, 256 and 512, and for non-square and rank-deficient inputs.
 
-It is kept anyway, and the reason is stated plainly rather than dressed up as a
-fix: on a wave64 ISA a `WarpSize` of 32 is simply the wrong number, the same
-mistake this repo already corrected in torch's `C10_WARP_SIZE`
-(`patches/pytorch/gfx803-c10-warp-size-wave64.patch`, where it did produce garbage)
-and in Triton's `ISAFamily::GCN3`. The pattern is provably wrong in isolation
-(`tools/tc-staleness/wavesize_proof.hip` double-counts at 1.982). No rocSOLVER
-routine tested here reaches a consumer in a way where that shows, so treat this as
-a latent defect and not as a measured correction, and look for a case that does
-before claiming credit for it. Anyone chasing that should note that
-`torch.linalg.cond` routes through SVD and not through rocSOLVER's LACN2 path, so
-the `lange` and condition-estimation consumers need the rocSOLVER C API
-(`roclange`, `rocgecond`, `rocsyrf2` families) rather than torch to be exercised.
+The patch stays because a `WarpSize` of 32 is the wrong number on a wave64 ISA. The
+same mistake in torch's `C10_WARP_SIZE` did produce wrong results
+(`patches/pytorch/gfx803-c10-warp-size-wave64.patch`). To exercise the `lange` and
+condition-estimation consumers, call the rocSOLVER C API (`roclange`, `rocgecond`,
+`rocsyrf2` families), because `torch.linalg.cond` goes through SVD.
 
 Apply with patches/rocsolver/rocsolver-wavesize-gfx8.sh, which uses `patch -p1`
 because the target is a sparse checkout of a monorepo subdirectory.

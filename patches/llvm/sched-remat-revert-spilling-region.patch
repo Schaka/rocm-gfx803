@@ -10,8 +10,7 @@ gfx8-dynamic-lds-align, 0004 gfx8-carry-add-sub-clamp, 0005
 gfx8-m0-preserved-across-calls, 0006 gfx8-no-i8-slp-vf, 0007
 sched-remat-revert-spilling-region, 0008 sched-revert-by-summed-excess, 0009
 gfx8-half-cast-cost, 0010 gfx8-mad24-shared-sdwa-extract. Paths under docs/ and
-tools/, and Dockerfile-Ollama, are in that repository. NOT YET RE-VERIFIED ON
-REAL HARDWARE in this repository's image.
+tools/, and Dockerfile-Ollama, are in that repository.
 
 Verified on real hardware by spy1134, RX 590 (gfx803), for correctness: every base image
 built with this patch (phases R3 to R5, docs/migration/results/r3.md, r4.md

@@ -41,14 +41,12 @@ patches, so that each effect can be switched off on its own.
 Applies to: rocm-systems release/therock-10.2, commit
 43fa692e568e65a1fb84f2d1c74415b042839f10, after va-reuse-defer.patch.
 
-VERIFIED ON REAL HARDWARE (gfx803 box, 2026-08-30) on ROCm 10.0, without
-va-reuse-defer-noremap.patch: parktest (a kernel writes a freed, parked VA)
-passes 2 of 2, against 2 of 2 faults with the parked VA unmapped. The
-restored mapping and the object's content are intact.
+Measured on ROCm 10.0, without va-reuse-defer-noremap.patch: a kernel that writes a
+freed, parked VA passes 2 of 2 runs, against 2 of 2 faults with the parked VA
+unmapped. The restored mapping and the object's content are intact.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. The build applies
-va-reuse-defer-noremap.patch after this patch, so parktest does not apply to
-the shipped chain. The D2H churn and vLLM checks in that patch's header
+The build applies va-reuse-defer-noremap.patch after this patch, so that test does
+not apply to the shipped chain. The D2H churn and vLLM tests in that patch's header
 cover fmm.c as it ships.
 
 diff --git a/projects/rocr-runtime/libhsakmt/src/fmm.c b/projects/rocr-runtime/libhsakmt/src/fmm.c

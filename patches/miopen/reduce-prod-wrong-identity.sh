@@ -1,9 +1,6 @@
 #!/bin/sh
-# Apply reduce-prod-wrong-identity.patch. That file gives the full reason, and it
-# states that the fault is not gfx803-specific. The patch came unchanged from
-# rocm6.4.4/patches/miopen/, and it was confirmed to apply cleanly against the
-# pinned 7.14 source before it was carried here. Only one line number moved, and no
-# content drifted.
+# Apply reduce-prod-wrong-identity.patch. That file gives the full reason. The
+# fault is not specific to gfx803.
 #
 # This driver uses `patch` and not `git apply`. On this git version,
 # `git apply --check` on a sparse checkout of a monorepo subdirectory reports

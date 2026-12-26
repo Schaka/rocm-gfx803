@@ -41,16 +41,12 @@ location.
 Applies AFTER d2h-staged-copy.patch (it edits the branch that patch
 introduced).
 
-VERIFIED ON REAL HARDWARE for defect 1: with this patch and
-va-reuse-defer-noremap.patch, the vLLM 10.0 Qwen3.5-2B bench
-(qwen35_2b_bench_v3.py) completes with EXIT=0 (prefill 311.0 tok/s, decode
-30.2 tok/s, 2101-token prompt, 128 decode tokens). The 7.14 record for the
-same bench is 331.7 / 24.4. That workload needs va-reuse-defer-noremap.patch
-to get past the code-object load.
+To test defect 1, load a vLLM model (Qwen3.5-2B, 2101-token prompt). It must
+generate without a crash. That workload also needs va-reuse-defer-noremap.patch to
+get past the code-object load.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE for defect 2. To reproduce it, copy a
-device tensor into the second half of a pinned host tensor as above, then
-compare both halves of `pinned` with the expected values.
+To test defect 2, copy a device tensor into the second half of a pinned host tensor
+as above, then compare both halves of `pinned` with the expected values.
 diff --git a/projects/clr/rocclr/device/rocm/rocvirtual.cpp b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 --- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp

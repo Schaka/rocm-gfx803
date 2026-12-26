@@ -83,12 +83,12 @@ Applies to: rocm-systems release/therock-10.2, commit
 va-reuse-defer-noremap.patch edit the park branch and fmm_do_release(), so
 they apply after this patch.
 
-VERIFIED ON REAL HARDWARE (RX 470 gfx803) on ROCm 6.4.4: the 52-shape
+Measured on an RX 470 with ROCm 6.4.4: the 52-shape
 harness 0 of 52 wrong (stock 6 to 10 of 52); ONNX Runtime ReductionOpTest
 suite 40 runs with no wrong sum and 2 page faults on kernel 6.19.10, and 169
 of 170 runs clean (1 page fault) on kernel 7.1.7.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. To verify, run ONNX
+To test the fix, run ONNX
 Runtime's ReductionOpTest suite (gtest filter `*ReductionOpTest*`) several
 times in an image built from the commit above. No wrong sums are expected;
 ReduceSum_apex_matrix_large is the case that fails without this patch.

@@ -81,8 +81,7 @@ with the solver forced (conv_drv.sh fp32|fp16 "1 2" ConvHipWinogradF2x3):
 34 of 34 runs verify in each type, fp32 error 2.2e-8 to 2.5e-7, fp16 1.3e-4
 to 3.9e-4; through Find, 51 of 51 in each type.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. To verify,
-run MIOpenDriver with MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvHipWinogradF2x3 and -V 1
+To test the fix, run MIOpenDriver with MIOPEN_DEBUG_FIND_ONLY_SOLVER=ConvHipWinogradF2x3 and -V 1
 on 3x3 stride-1 pad-1 shapes, fp32 and fp16, forward and backward data.
 
 Applies after restore-gfx803-winograd, winograd-fused-conv-miscompute,

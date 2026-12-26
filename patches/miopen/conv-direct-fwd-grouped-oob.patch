@@ -52,8 +52,6 @@ docs/migration/results/a5.md),
 fusion_grouped gives the same result: grouped plans not fused, plain 3x3 and
 5x5 plans fused and right.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
-
 diff --git a/src/solver/conv_hip_dir2Dfwd_fused.cpp b/src/solver/conv_hip_dir2Dfwd_fused.cpp
 index 2df7313..2ab4291 100644
 --- a/src/solver/conv_hip_dir2Dfwd_fused.cpp

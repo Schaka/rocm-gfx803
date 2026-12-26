@@ -1,8 +1,5 @@
 #!/bin/sh
 # Apply winograd-fused-conv-miscompute.patch. That file gives the full reason.
-# The patch came unchanged from rocm6.4.4/patches/miopen/, and it was confirmed to
-# apply cleanly against the pinned 7.14 source before it was carried here. Only
-# line numbers moved, and no content drifted.
 #
 # This driver uses `patch` and not `git apply`. On this git version,
 # `git apply --check` on a sparse checkout of a monorepo subdirectory reports

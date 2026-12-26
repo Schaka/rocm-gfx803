@@ -77,8 +77,7 @@ Applies to: MIOpen @ rocm-libraries release/therock-10.2, commit
 8faffed0f978198ccf6fcfbd57e8db6afc83f35f. gfx803 only: each restored branch
 is gated on the gfx803 device name, so no other architecture changes.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. Run these checks on the
-card, in a container of the image that this pin builds:
+To test the fix, run these checks on the card, in a container of the image that this pin builds:
 
   sh /work/tools/correctness-suite/build.sh /tmp/suite-bin /opt/rocm
   ONLY="conv:ConvBinWinograd3x3U conv:ConvBinWinogradRxS" \

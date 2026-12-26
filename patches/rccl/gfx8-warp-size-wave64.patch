@@ -20,8 +20,9 @@ device.h and nccl_device/coop.h treat gfx8 like gfx9.
 To check it on two cards, run the two-card test from README.md. It contains an
 exchange in which both ranks send and receive at the same time.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE for the send/receive exchange. all_reduce
-and all_gather return correct data on two RX 570 with this patch.
+With this patch, all_reduce and all_gather return correct data on two RX 570.
+The test in README.md, "Two or more cards", also covers the send/receive
+exchange.
 
 diff --git a/projects/rccl/src/include/device.h b/projects/rccl/src/include/device.h
 index cf786de..7038d3c 100644

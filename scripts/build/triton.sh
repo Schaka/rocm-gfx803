@@ -68,9 +68,8 @@ echo "LLVM/MLIR build for triton: $jobs parallel jobs"
 # NVVM dialect into the core triton library unconditionally, not only into the
 # (also always built, and here simply unused) nvidia backend.
 #
-# Two flags are NOT in that upstream recipe and are added here because our own
-# hardware verification found them load-bearing, not because upstream's own
-# recipe is wrong for upstream's own (downloaded, not self-built) LLVM binaries:
+# Two flags are added to that upstream recipe, and triton does not work without
+# them:
 #   - LLVM_ENABLE_RTTI=ON: triton's own Python extension compiles without
 #     -fno-rtti, so it needs typeinfo for LLVM/MLIR's class hierarchy, which a
 #     default (RTTI-off) LLVM build does not export.
@@ -82,13 +81,8 @@ echo "LLVM/MLIR build for triton: $jobs parallel jobs"
 # GCC, not clang, builds this LLVM despite the ENV CC/CXX above and despite
 # clang being the faster choice for LLVM's own Release build: Ubuntu clang
 # 21.1.8 segfaults deterministically compiling
-# mlir/lib/IR/BuiltinDialectBytecode.cpp (SideEffects aside, this is a
-# generic clang bug, not a gfx803 patch touching LLVM/MLIR source, since no
-# patch in this repo does). Confirmed not a stack-overflow: the crash
-# reproduces identically with the process stack limit raised to 1GB, to 4GB,
-# and to truly unlimited. Confirmed not a PCH problem either:
-# CMAKE_DISABLE_PRECOMPILE_HEADERS=ON still crashes the same way. GCC compiles
-# the same source without issue. ENV CC/CXX stay clang for triton's own wheel
+# mlir/lib/IR/BuiltinDialectBytecode.cpp. A larger stack limit and
+# CMAKE_DISABLE_PRECOMPILE_HEADERS=ON do not help. GCC compiles the same source. ENV CC/CXX stay clang for triton's own wheel
 # build below, which never touches this file.
 cmake -S /llvm-project/llvm -B /llvm-build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \

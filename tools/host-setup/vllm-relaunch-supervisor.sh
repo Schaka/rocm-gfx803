@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
-# Workaround, not a fix: gfx7/8 has a per-process GPU/KFD wedge (see
-# RESOLVED_VRAM_MARGINALITY_INVESTIGATION.md problem 1) that a small fraction of vLLM launches hit early in
-# startup, during the first device-to-device blit-kernel copy (observed:
-# HIP loading a compiled kernel module onto the GPU). Once a process hits
-# it, every later blit-kernel dispatch in that SAME process fails too --
-# confirmed this doesn't just mean the current dispatch, but the whole
-# process: signal retry, queue recreation, and queue warm-up (all tried
-# and measured against real hardware) recover 0% of the time once a
-# process has hit it once. There is nothing left to retry *inside* the
-# process. A fresh process, though, has its own independent ~30-35%
-# chance of hitting it -- so relaunching the whole process until one
-# clears the early danger window reaches the user's target reliability
-# (0.65-0.70 pass rate compounds to >99% within a handful of attempts).
+# Restart a vLLM launch that hits the lost-interrupt fault of gfx7/8. See
+# "Lost completion interrupts" in vllm/NOTES.md.
+#
+# The fault hits during an early device copy, usually while HIP loads a compiled
+# kernel. After that, every later copy in the same process fails too, so a retry
+# inside the process cannot help. A new process starts clean, so this script
+# relaunches the whole process until one gets past the early window.
 #
 # Usage: vllm-relaunch-supervisor.sh <full vllm command...>
 # Exit code and stdout/stderr behavior match running the wrapped command

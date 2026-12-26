@@ -62,19 +62,16 @@ COST
 Each H2D copy gets an extra CPU memcpy, done by the submitting thread. A
 copy from a pinned source also waits on the CPU for earlier work in its
 queue, so a `non_blocking=True` upload from pinned memory no longer
-overlaps with the kernels queued before it. Nobody has measured the
-throughput cost yet.
+overlaps with the kernels queued before it.
 
 Applies AFTER d2h-null-dsthost.patch (the copyMemory hunk extends the
 branch that patch rewrites).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE. This file is generated against the
-pinned 10.2 tree. An earlier version of the same change ran on the ROCm
-10.1 stack, on an RX 580 2048SP with torch 2.14. Without it, the layer loop above hung or
-faulted on layer 13 (net.blocks.0.mlp.layer2.weight, [2048, 8192]). With
-it, all 515 layers ran clean, round trips of float32, float16, bfloat16,
-int32 and int8 up to 134 MB were correct, and 50 alloc/copy/free cycles of
-33.5 MB unpinned tensors passed.
+Measured on ROCm 10.1 with torch 2.14, on an RX 580 2048SP. Without the fix, the
+layer loop above hangs or faults on layer 13 (net.blocks.0.mlp.layer2.weight,
+[2048, 8192]). With it, all 515 layers run clean, round trips of float32, float16,
+bfloat16, int32 and int8 up to 134 MB are correct, and 50 alloc/copy/free cycles of
+33.5 MB unpinned tensors pass.
 diff --git a/projects/clr/rocclr/device/rocm/rocblit.cpp b/projects/clr/rocclr/device/rocm/rocblit.cpp
 --- a/projects/clr/rocclr/device/rocm/rocblit.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocblit.cpp

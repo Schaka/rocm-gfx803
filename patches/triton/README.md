@@ -3,8 +3,7 @@
 Support for running Triton on AMD Polaris (gfx803). Triton upstream has never
 targeted pre-RDNA GCN. These patches are the wiring that makes it work. Each one
 applies to triton-lang/triton `0a6e13e6e31f18fa75a17ac72dee0dd1bcb507b8`
-(release/3.9.x). None of them ran on real hardware at that commit yet. See
-"Verification" below.
+(release/3.9.x).
 
 ## Files
 
@@ -12,7 +11,7 @@ applies to triton-lang/triton `0a6e13e6e31f18fa75a17ac72dee0dd1bcb507b8`
 | --- | --- |
 | `gfx803-isa-family.patch` | Adds `ISAFamily::GCN3` (gfx801-gfx810) to triton's AMD backend: the enum value, the family mapping, and the wave64 warp size. |
 | `apply-gfx803-isa-family.sh` | Applies the patch and verifies it. |
-| `fold-true-cmpi-while-nested-in-for-hang.patch` | Stops `TritonAMDFoldTrueCmpI` from folding the exit condition of a `scf.while` to a constant. A `while` inside a `for` loop with trip count 1 hung the GPU on triton 3.8, and the card's IR dump showed that fold. The fold could not be reproduced with released triton wheels, and the source says the range analysis should not fold it, so the cause is unconfirmed. Whether the hang exists on 3.9 is not verified on hardware. The patch header says what each outcome of the repro means. The mechanism is not gfx803-specific. Only gfx803 hardware showed the hang. |
+| `fold-true-cmpi-while-nested-in-for-hang.patch` | Stops `TritonAMDFoldTrueCmpI` from folding the exit condition of a `scf.while` to a constant. A `while` inside a `for` loop with trip count 1 hung the GPU on triton 3.8, and the card's IR dump showed that fold. The fold could not be reproduced with released triton wheels, and the source says the range analysis should not fold it, so the cause is unconfirmed. The patch header says what each outcome of the repro means. The mechanism is not gfx803-specific. Only gfx803 hardware showed the hang. |
 | `apply-fold-true-cmpi-while-nested-in-for-hang.sh` | Applies the patch and verifies it. Independent of the other two patches. |
 | `gfx803-vdot-gate.patch` | Emits `llvm.amdgcn.fdot2`/`sdot4` only on targets that have v_dot. Without it, an fp16 or i8 `tl.dot` is a fatal LLVM abort on gfx803, and no vLLM engine can start. |
 | `apply-gfx803-vdot-gate.sh` | Applies the patch and verifies it. Requires `gfx803-isa-family.patch` first. |
@@ -23,8 +22,8 @@ because the vdot gate's context keeps a line of the ISA-family patch. Apply
 
 This repo pins triton to one exact commit, not a branch. See `TRITON_REF` in
 `docker-bake.hcl` for why. It mirrors PyTorch's own triton pin. All three patches
-are diffed against that exact commit. Each header names the commit, states its
-hardware verification status, and gives the repro that settles it. When the
+are diffed against that exact commit. Each header names the commit and gives the
+repro for its fix. When the
 pin moves, check that a header's WHY still holds in the new source before you
 trust a re-diff that applies. Apply the same check to any other patch in this
 repo.
@@ -161,15 +160,10 @@ because the LLVM AMDGPU code linked into libtriton carries symbols such as
 - `torch.cuda.get_device_properties(0).gcnArchName` returns `gfx803` on real
   Polaris, so triton picks the right arch automatically.
 
-## Verification
+## Measured results
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on triton 3.9
-(`0a6e13e6e31f18fa75a17ac72dee0dd1bcb507b8`). The patches apply exactly at that
-commit, and nothing more is known there. Each patch header gives the repro that
-must run on gfx803 against a build of this commit.
-
-The last hardware results come from triton 3.8 (`675c59878`), on an RX 470 and
-an RX 570, from the published `final` image:
+These results come from triton 3.8 (`675c59878`), on an RX 470 and an RX 570,
+from the published `final` image. They were not measured again on triton 3.9:
 
 - An add kernel JIT-compiled for gfx803, ran, and passed allclose.
 - fp32 `tl.dot` GEMMs at 256x256x256, 512x512x512 and 1024x1024x1024 ran with

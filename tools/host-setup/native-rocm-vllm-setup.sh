@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
 # Install a working ROCm+PyTorch+vLLM stack directly on the gfx803 box's
 # host OS, copied from an already-working container (ct-old by default),
-# so real-hardware debugging (gdb, kprobes, ftrace, /sys/kernel/debug/...)
-# no longer needs `docker exec` wrapping or PID-namespace translation.
+# so that gdb, kprobes, ftrace and /sys/kernel/debug/... work without
+# `docker exec` and without PID-namespace translation.
 #
-# WHY this exists: this box is dedicated gfx803 test hardware, not a
-# shared multi-tenant machine, so there's no isolation benefit to running
-# the actual workload in a container here -- only cost (every debugging
-# session needs docker exec, gdb/ftrace/kprobe PIDs don't match host PIDs,
-# and container filesystem churn from repeated testing is harder to reason
-# about than host state). Session found and worked around three
-# container-relative-path traps doing this the first time; this script
-# captures the fixes so they don't need rediscovering:
+# Three things in the container point outside the copied directories, and this
+# script handles each one:
 #   1. /opt/rocm's bin/lib/include/etc are symlinks through
 #      /etc/alternatives/rocm-* -- those alternatives entries live outside
 #      /opt/rocm itself and must be created separately on the host.

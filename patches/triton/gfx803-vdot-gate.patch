@@ -89,8 +89,7 @@ within 2^24.
 
 VERIFICATION
 ------------
-NOT YET RE-VERIFIED ON REAL HARDWARE on triton 3.9. The last hardware run used
-triton 3.8 (675c59878) on an RX 570: a 16x16 `tl.dot` per dtype, compiled and
+Measured with triton 3.8 (675c59878) on an RX 570: a 16x16 `tl.dot` per dtype, compiled and
 run, GPU result against a float64 CPU reference.
 
 | dtype | without the patch  | with the patch                                         |

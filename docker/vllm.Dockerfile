@@ -1,8 +1,7 @@
 # syntax=docker/dockerfile:1
 #
-# The gfx803 vLLM fork, built from the vendored source at vllm/ (see
-# AGENTS.md, "vLLM lives in vllm/ as a hard fork"). No upstream checkout, no
-# ref pin: the build context already is the pinned source.
+# The gfx803 vLLM fork, built from the vendored source at vllm/. The build
+# context is the pinned source.
 #
 # Needs no patched rocBLAS, MIOpen or rocSOLVER: vllm/CMakeLists.txt links only
 # libamdhip64 at build time (the only find_package(HIP)-driven link target in
@@ -37,10 +36,7 @@ RUN pip install --no-cache-dir /tmp/torch/*.whl && rm -rf /tmp/torch
 # cmake, ninja, setuptools-rust, jinja2 and regex: vllm/setup.py and its cmake
 # extension build need these. numpy, pyyaml and requests: vllm/setup.py reads
 # them at import time before the extension build even starts, through
-# vllm/envs.py and vllm/version.py. This mirrors the box's own build, which
-# runs `pip3 install --no-build-isolation --no-deps -e .` against a venv that
-# already carries the same set from an earlier, unrelated install -- see
-# vllm/BUILD.md.
+# vllm/envs.py and vllm/version.py.
 RUN pip install --no-cache-dir \
         "cmake>=3.26.1,<4" ninja "setuptools>=77.0.3,<81.0.0" setuptools-scm \
         setuptools-rust "jinja2>=3.1.6" regex numpy pyyaml requests packaging

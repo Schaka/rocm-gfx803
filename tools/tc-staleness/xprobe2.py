@@ -1,5 +1,4 @@
-# Cross-queue READER direction, done right this time (the earlier version compared
-# pre+a, which is 2t+1, against t+1 -- a test bug, not a hardware finding).
+# Cross-queue READER direction.
 # A kernel on the default ring reads a buffer that a side-ring kernel wrote, after
 # the default ring had already cached its previous contents. No copy engine here:
 # this isolates the dispatch-side acquire from the pre-copy fence.

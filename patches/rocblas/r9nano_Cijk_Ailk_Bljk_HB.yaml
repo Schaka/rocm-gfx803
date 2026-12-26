@@ -6,9 +6,8 @@
 # this hardware fell through to the generic _fallback_ kernel. With the patch
 # applied, this config makes the rocBLAS build's Tensile library generation
 # (asm_full) emit real fp16 kernels. Copied into the rocBLAS Logic tree by
-# the root Dockerfile; see TENSILE_GFX803_FP16_TODO.md for the investigation
-# and the on-hardware benchmark (the MT32x64x8 kernel below measured
-# ~1.3-1.4x over the rocBLAS fp16 fallback at the model's shapes).
+# scripts/build/rocblas.sh. The MT32x64x8 kernel below is about 1.3-1.4x as fast
+# as the rocBLAS fp16 fallback at the shapes of a 1.5B language model.
 #
 # The single solution is the verified MT32x64x8 kernel (tail + unrolled main
 # loop both validate 0-mismatch on the RX 470). The ExactLogic table maps the

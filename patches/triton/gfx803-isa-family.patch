@@ -31,8 +31,7 @@ gfx803-vdot-gate.patch.
 
 VERIFICATION
 ------------
-NOT YET RE-VERIFIED ON REAL HARDWARE on triton 3.9. The last hardware run used
-triton 3.8 (675c59878): on an RX 470, an add kernel and fp32 `tl.dot` GEMMs at
+Measured with triton 3.8 (675c59878): on an RX 470, an add kernel and fp32 `tl.dot` GEMMs at
 256, 512 and 1024 compiled, loaded and ran with exact results (maxerr 0.0).
 
 Repro to run on this commit, on gfx803:

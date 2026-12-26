@@ -1,26 +1,14 @@
 """gfx803 (Polaris/GCN3) hand-written GEMM for prefill (n>1) linear layers.
 
-Routed to ONLY gate_up_proj-shaped weights (out_features >= 8192, see the
-caller-side gate in utils.py), no upper or lower M bound -- re-measured
-head-to-head against rocBLAS/Tensile's fixed gfx803 fp16 HPA kernel
-(`patches/rocblas/tensile-gfx803-fp16-nond16.patch` +
-`r9nano_Cijk_Ailk_Bljk_HB.yaml`) on real, VRAM-clock-fixed hardware: this
-kernel wins at every M measured, 128 through 8192. Coverage is bounded
-instead by VLLM_GFX803_GEMM_CACHE_MB (see _MAX_TOTAL_CACHE_BYTES below) --
-weights past that budget fall back to Tensile every call, which still
-wins at o_proj/down_proj-shaped weights it was never tuned to beat.
+utils.py routes a weight here when its output size is divisible by 64, it has no
+bias, and its transposed copy fits in the cache below. For those shapes this
+kernel beats rocBLAS. VLLM_GFX803_GEMM_CACHE_MB limits the cache, and a weight
+past that limit uses rocBLAS.
 
-The kernel itself: root-caused via direct inspection of the compiled
-gfx803 ISA (extract the code object with `clang-offload-bundler
--unbundle`, read resource usage with `llvm-readobj --notes`) -- a plain
-tiled+register-blocked design was silently spilling 35 VGPRs/thread to
-memory every iteration because the compiler was targeting a
-higher-occupancy config than this kernel's real register need supports.
-`__launch_bounds__(256, 1)` (trade occupancy for register budget)
-eliminates the spilling entirely, and combined with double buffering
-(prefetch the next K-tile while computing on the current one) is what
-gets it competitive at all (see NOTES.md for the
-full investigation).
+`__launch_bounds__(256, 1)` on the kernel is required for its speed. Without it,
+the compiler targets a higher occupancy and spills 35 VGPRs per thread to memory
+on every iteration. NOTES.md, "Reading a kernel's register use", shows how to
+see that.
 
 Compiled once via `hipcc --offload-arch=gfx803 -O3 -shared -fPIC -o
 libgfx803gemm.so ../../gfx803_kernels/gfx803_gemm_lib.hip` (source lives
@@ -41,8 +29,7 @@ module caches one transposed-contiguous copy of each weight tensor
 the same one-time-cost-then-reuse pattern as everything else in this
 gfx803 kernel set.
 
-A native-[N,K]-layout variant (no transpose, no cache) was tried and
-reverted -- see NOTES.md. Reading the weight in
+A native-[N,K]-layout kernel needs no copy but is slower. Reading the weight in
 its native layout means adjacent threads land on far-apart rows (K*2
 bytes apart) instead of the contiguous, coalesced reads the transposed
 layout gives, and that per-call slowdown outweighed the coverage gain it
@@ -81,32 +68,12 @@ def _lib() -> ctypes.CDLL:
 # nn.Parameter's storage for the process lifetime (never a transient
 # tensor), matching how vLLM itself holds weight references.
 #
-# The caller (utils.py) now only routes gate_up_proj-shaped weights here
-# (see this module's docstring), so the cap only needs to admit that one
-# shape -- ~55MB/layer * 28 layers ~= 1.5GB total, a real, permanent VRAM
-# cost (this box's RX 470 has 8GB total), accepted because it's the only
-# shape left where this kernel actually wins once Tensile's fixed fp16
-# kernel is in the built image. Previously this cap was set to EXCLUDE
-# gate_up_proj and admit o_proj/down_proj instead, back when this kernel
-# was the fast path for those shapes too -- see NOTES.md for why
-# that routing changed.
+# A transposed copy stays in VRAM for good, so very large weights (lm_head) are
+# not worth one on an 8 GB card.
 _MAX_CACHED_WEIGHT_BYTES = 64 * 1024 * 1024
-# Total budget across every cached weight, not just the per-weight cap
-# above. Default 768MB (~10% of an 8GB card) leaves ~8-12 of Qwen3.5-2B's
-# 24 gate_up_proj layers permanently uncached (full coverage needs
-# ~1.15GB: 24 * ~48MB/layer at K=2048 N=12288 fp16), so those layers'
-# prefill calls fall through to Tensile every time. Raising this budget
-# buys more prefill coverage; the cache is populated during the first real
-# forward pass, before vLLM's KV-cache memory profiling settles, so a
-# bigger cache does shrink the KV-cache pool -- but measured decode
-# throughput is unaffected by that shrink at every budget tried (768MB and
-# 1200MB both measured at 22.6 tok/s on this box, Qwen3.5-2B, 2101-token
-# prompt, RX 470 8GB, gpu_memory_utilization=0.98, single-request batch=1,
-# 2026-08-29 -- decode is bounded by the Triton paged-attention fallback
-# and rocBLAS's GEMV kernel, neither of which this cache touches). Raise
-# this freely for prefill-heavy workloads via the VLLM_GFX803_GEMM_CACHE_MB
-# env var (MB, not bytes) -- see README.md's gfx803 section for the
-# measured curve.
+# Total for all cached weights. 768 MB is about 10% of an 8 GB card. A larger
+# value makes prefill faster for models whose weights do not all fit, and it
+# leaves less VRAM for the KV cache. Decode speed does not depend on it.
 _MAX_TOTAL_CACHE_BYTES = int(os.environ.get("VLLM_GFX803_GEMM_CACHE_MB", "768")) * 1024 * 1024
 _TRANSPOSED_WEIGHT_CACHE: dict[int, torch.Tensor] = {}
 _cache_bytes_used = 0

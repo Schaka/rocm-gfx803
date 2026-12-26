@@ -2,8 +2,7 @@
 
 Findings from benchmarking llama.cpp's HIP backend on an RX 470 (gfx803,
 Polaris) against its own Vulkan backend on the same GPU, same model, same
-build commit. Everything here is hardware-measured on a real Polaris card —
-none of it is guessed from reading code. If you want to make llama.cpp's
+build commit. If you want to make llama.cpp's
 ROCm/HIP path faster on pre-RDNA GCN, start here.
 
 The single most useful number to keep in mind: **Vulkan achieves 163 t/s
@@ -39,9 +38,9 @@ pp512 on the patched HIP build is 58.72 — flat with pp128, which is another
 clue that launch overhead is not the limiter (bigger batches should amortize
 launch cost, and they don't).
 
-## What the bottleneck is NOT (all eliminated experimentally)
+## What the bottleneck is not
 
-These were each tested and proven NOT to be the cause of the prefill gap:
+Tests ruled out each of these as the cause of the prefill gap:
 
 1. **Launch overhead.** HIP CUDA graphs were made to work on gfx803 (see
    below) and gave *zero* speedup. Graphs eliminate per-node host-side
@@ -70,7 +69,7 @@ Dispatcher-reported dispatch grid was 4096x4 workgroups of 256 threads on
 too much work per useful multiply, and gfx803's ISA makes that worse than on
 any newer architecture (no `v_dot4`, no `v_add3_u32`).
 
-## The packed-dp4a patch (implemented, verified, +47.6%)
+## The packed-dp4a patch (+47.6%)
 
 gfx803 has no integer dot-product instruction. `ggml_cuda_dp4a()` in
 `ggml/src/ggml-cuda/common.cuh` upstream falls back to a scalar 4x loop.
@@ -85,8 +84,7 @@ The fix in `gfx803-packed-dp4a.patch` adds a `GCN4` branch to
 - 3x `v_add_u32_e32` to accumulate = 3 instructions
 - Total: 7 instructions per 4-wide dot (vs 4+ scalar for the fallback)
 
-Critical GCN3 gotchas discovered the hard way (all verified on real
-hardware / llvm-mc against `-mcpu=gfx803`):
+GCN3 rules to know when you write such a kernel:
 
 1. **`v_add3_u32` does not exist on gfx803.** It appears in newer GCN/RDNA
    ISA. Do not use it.
@@ -107,8 +105,7 @@ hardware / llvm-mc against `-mcpu=gfx803`):
 5. **`v_mul_u32_u24` with `src0_sel`/`src1_sel` byte selects IS supported**
    on gfx803 (the SDWA form), confirming the mul path is the right one.
 
-The patch is `gfx803-packed-dp4a.patch` in this directory. It was verified
-for correctness (coherent model output) and measured at +47.6% prefill.
+The patch is `gfx803-packed-dp4a.patch` in this directory.
 `apply-packed-dp4a.sh` applies it to a llama.cpp checkout and verifies the
 apply.
 
@@ -148,23 +145,21 @@ root cause is in the ROCm HIP runtime, not llama.cpp:
 
 This is a genuine ROCm runtime bug (upstreamable to ROCm/CLR). The graph
 feature's entire performance advantage lives in the segmented path, and
-that path is what's broken on gfx803. If graphs ever get fixed at the
-source, re-test — the launch-overhead question was never definitively
-closed because the fast path never ran.
+that path is what's broken on gfx803. If the segmented
+path gets fixed at the source, measure the launch overhead again.
 
 ## Summary of the wins that exist for gfx803
 
-- **+47.6% prefill** (39.55 -> 58.38): the packed-dp4a patch. Verified,
-  implemented, in this folder.
+- **+47.6% prefill** (39.55 -> 58.38): the packed-dp4a patch in
+  this folder.
 - **+0% from HIP graphs**: launch overhead proven not to be the bottleneck;
   the graph fast path is also broken on this arch (separate ROCm bug).
 - **~2.8x prefill left on the table** (58 vs 163): lives in the mmq kernel
   internals. Needs a GCN3-tuned mmq config, or better, a hand-written GCN
   matmul like the Vulkan backend already has. This repo chose to pursue
   that via vLLM kernels on the gfx906 base rather than inside llama.cpp.
-- **~1.4x decode left** (17.8 vs 24.9): the mmvq mat-vec path. Untested
-  territory here — the config table has a GCN entry but its parameters were
-  never measured on Polaris.
+- **~1.4x decode left** (17.8 vs 24.9): the mmvq mat-vec path. The config
+  table has a GCN entry whose parameters are not tuned for Polaris.
 
 ## Reproducing
 

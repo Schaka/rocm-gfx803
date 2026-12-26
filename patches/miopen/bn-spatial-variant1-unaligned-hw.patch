@@ -62,8 +62,6 @@ In the base image built with this patch (phase A5, its
 docs/migration/results/a5.md):
 bn_fwd_train 11 of 11, bn_bwd_sweep 90 of 90, bn_drv.sh 30 of 30.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
-
 diff --git a/src/kernels/MIOpenBatchNormBwdSpatial.cpp b/src/kernels/MIOpenBatchNormBwdSpatial.cpp
 index 87d001f..0d69819 100644
 --- a/src/kernels/MIOpenBatchNormBwdSpatial.cpp

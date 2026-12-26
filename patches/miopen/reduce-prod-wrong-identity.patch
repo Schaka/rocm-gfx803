@@ -1,4 +1,4 @@
-MIOpen (pinned tag rocm-6.4.4): fix ReduceCalculation's Prod (multiply)
+MIOpen: fix ReduceCalculation's Prod (multiply)
 kernel to seed its accumulator with the multiplicative identity (1)
 instead of the additive identity (0).
 
@@ -20,37 +20,14 @@ first multiply already yields 0, and every subsequent multiply keeps it
 at 0 -- so ProdForward returns an all-zero output for any non-empty
 reduction, regardless of the input values.
 
-Confirmed via a standalone MIOpen-only repro (no ORT/model involved):
-miopenReduceCalculationForward with MIOPEN_REDUCE_CALCULATION_SUM over a
-3D tensor (contiguous, reducing a non-last axis, matching
-IsValidLength/IsNotLastDim) returns the correct sum (cos(host_ref,
-gpu)=1.0000) across several shapes; the identical harness with
-MIOPEN_REDUCE_CALCULATION_PROD instead of SUM returns all zeros
-(cos=0.0000) for every shape tested, including a trivial single-element
-reduction (a "reduction" over one element should just return that
-element unchanged -- it returns 0 instead). Checked upstream: the
-identical unfixed code (same accumulator init, same reduce_func) is
-still present verbatim as of the newest available MIOpen tag,
-rocm-7.2.4 -- this is not something already fixed post-6.4.4.
+To reproduce, call miopenReduceCalculationForward with
+MIOPEN_REDUCE_CALCULATION_PROD on a contiguous 3D tensor and reduce an axis that
+is not the last one. The output is all zeros for every shape, also for a single
+element. MIOPEN_REDUCE_CALCULATION_SUM is right on the same input.
+tools/correctness-suite/reduce_sweep.cpp covers both.
 
-Likely why it went uncaught despite being this blatant: the whole
-ReduceCalculation entry point is gated behind MIOPEN_BETA_API. That
-macro is unconditionally defined for every MIOpen build (see
-CMakeLists.txt: `add_definitions("-DMIOPEN_BETA_API=1")`), so the
-broken code ships in every release, including 6.4.4 and 7.2.4 -- but
-"beta" here means the API is new (2023-2024) and Sum is the entry
-point real callers actually reach (e.g. ONNX ReduceSum lowering); Prod
-looks like a much rarer callsite that few if any inference stacks
-(ONNX Runtime's ROCM EP / MIGraphX included) route through this
-specific MIOpen function for, so an all-zero-output bug this obvious
-could survive unexercised in practice.
-
-This is a plain logic bug in shared, architecture-generic kernel source
-(src/kernels/MIOpenReduceCalculation.cpp) with no device-name gating at
-all -- it reproduces identically on every ROCm architecture MIOpen
-supports, not just gfx803. It's included in this repo's patch set
-because we build MIOpen from source here anyway and ship it in the same
-image; it is also a legitimate candidate to report upstream to AMD.
+The fault is in shared kernel source, so it affects every architecture that
+MIOpen supports.
 
 WHAT
 ----
@@ -60,8 +37,7 @@ this resolves via `if constexpr` with no runtime cost): 1 for Prod, 0
 for Sum. Applied to both the single-pass and parallel-split reduction
 kernels since both duplicate the same accumulator-init line.
 
-Applies to: MIOpen @ rocm-6.4.4, all architectures -- this is not
-gated to gfx803 in any way; see reduce-prod-wrong-identity.sh for how
+Applies to: MIOpen, all architectures. See reduce-prod-wrong-identity.sh for how
 this patch is applied and verified at build time.
 
 diff --git a/src/kernels/MIOpenReduceCalculation.cpp b/src/kernels/MIOpenReduceCalculation.cpp

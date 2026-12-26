@@ -1,8 +1,7 @@
 # Building vLLM for gfx803
 
 This guide explains how to build the gfx803 (Polaris) port of vLLM that
-lives in this folder. This build ran on real hardware before. Follow
-the steps below to repeat it.
+lives in this folder.
 
 vLLM here is vendored, not patched. This folder is upstream vLLM
 `v0.29.0` with the gfx803 port applied on top. You do not write a
@@ -16,10 +15,9 @@ get around a Tensile GEMV path that returns silently wrong results.
 
 If you have not read `NOTES.md`, read it first. It records what the port
 changes and how each change was measured, including the gfx7/8
-EOP-interrupt-loss erratum. That erratum is a firmware-level finding from
-earlier runs on this line; it has not reproduced in the runs since, so
-this path does run end to end. A workload you expect to run for hours
-should still use the relaunch supervisor `NOTES.md` describes.
+EOP-interrupt-loss erratum. That erratum is in the firmware and it is
+intermittent, so run a workload that you expect to take hours under the
+relaunch supervisor that `NOTES.md` describes.
 
 ## Where you build
 
@@ -140,11 +138,11 @@ torchvision, torchaudio, and ONNX Runtime, instead of waiting behind
 them.
 
 The CI build compiles the same three kernels as Step 4 above, with the
-same `hipcc` commands. It builds them against the same 10.0-line ROCm
+same `hipcc` commands. It builds them against the same ROCm
 and PyTorch that `docker/final.Dockerfile` assembles.
 `docker/final.Dockerfile` then installs the resulting wheel. It also
 copies the three compiled kernels into place on its own. A manual run
-of the "Build gfx803 (ROCm 10.0)" workflow builds and wires in vLLM by
+of the "Build gfx803 (ROCm 10.x)" workflow builds and wires in vLLM by
 default. Uncheck "Build the vendored gfx803 vLLM fork" to skip it and
 reuse the last published `vllm` image instead.
 
@@ -152,12 +150,7 @@ An image build verifies that the package imports, not that an engine
 runs: nothing in the pipeline starts vLLM on the card. The on-card gate
 `tools/imgvalidate.sh` covers the shipped libraries, the coherence
 probes, the fp16 GEMM sweep and a triton dot canary, but never imports
-vLLM, so Step 5 below is the only engine check there is. It has been run
-against the image carrying the previous fork (`vllm 0.20.1+gfx803`),
-which started an engine and generated coherent greedy text at 46.6 tok/s
-on Qwen3-0.6B. The 0.29.0 fork in this folder has so far been checked on
-the box-native install only, so that run is still owed for an image of
-it.
+vLLM. To check the engine in an image, run the check in the next section.
 
 ## Using vLLM in the final image
 

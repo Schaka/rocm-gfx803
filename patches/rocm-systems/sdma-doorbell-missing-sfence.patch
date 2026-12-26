@@ -32,8 +32,7 @@ Applies to: rocm-systems release/therock-10.2, commit
 43fa692e568e65a1fb84f2d1c74415b042839f10. The change is not gated on the
 architecture, so it affects every SDMA queue.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. The fence changes no
-result on gfx803, so the check is that nothing regresses: run
+The fence changes no result on gfx803, so the test is that nothing regresses: run
 tools/imgvalidate.sh on an image built from the commit above.
 
 diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_sdma_queue.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/runtime/amd_sdma_queue.cpp

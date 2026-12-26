@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
 """Layer 4: real-model op-coverage bisection.
 
-Generalizes the CLAP-specific scan scripts used to find the Winograd
-fused-CBA bug into a model-agnostic tool: point it at any ONNX model, it
-extracts a real per-node subgraph for every node with a numeric tensor
-output (via onnx.utils.extract_model -- NOT tapping an extra output on the
-full graph, which suppresses graph-optimizer fusion and hides exactly the
-class of bug this whole suite exists to find), runs it through CPUExecutionProvider
-(reference) vs ROCMExecutionProvider with and without ConvActivationFusion,
-and reports cosine similarity per node. A node whose fused cos is much worse
-than its unfused cos is the signature of the bug class already found twice
-in this project (fusion-plan-wrapped kernel miscomputing a shape its
-non-fused sibling gets right).
+Point it at any ONNX model. It extracts a real per-node subgraph for every node
+with a numeric tensor output, runs it through CPUExecutionProvider (reference) and
+through ROCMExecutionProvider with and without ConvActivationFusion, and reports
+the cosine similarity per node. It uses onnx.utils.extract_model, because an extra
+output on the full graph suppresses the optimizer's fusion and hides fusion bugs.
 
-Meant to run unattended overnight against a fleet of models, same as the
-MIOpen op sweeps in this directory -- structured output for later analysis,
-not just a println tool.
+A node whose fused cos is much worse than its unfused cos points at a fused kernel
+that miscomputes a shape its unfused sibling gets right.
 
 Usage:
     MODEL_PATH=/path/to/model.onnx python3 model_bisect.py \
@@ -85,10 +78,8 @@ def main():
     graph = m.graph
     in_names = [i.name for i in graph.input]
 
-    # Every node with at least one output is a bisection candidate --
-    # not just Conv. Real correctness bugs have been found in Conv so far,
-    # but activ/pool/norm ops are equally arch-blind and untested at the
-    # real-model level (only synthetically, via the op sweeps).
+    # Every node with an output is a candidate and not only Conv, because the
+    # activation, pooling and norm solvers have the same kind of arch gates.
     candidates = [n for n in graph.node if len(n.output) > 0 and n.output[0]]
     if args.limit:
         candidates = candidates[: args.limit]

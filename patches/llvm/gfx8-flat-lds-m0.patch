@@ -1,9 +1,8 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): FLAT accesses on
 GFX6-GFX8 initialise and use M0
 
-Verified on real hardware by spy1134 in
-https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
-RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A3,
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT).
+Measured there on an RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A3,
 its docs/migration/results/a3.md):
 tools/gate/compiler/flatlds.hip, built with the image's hipcc: 64 of 64 values
 right through LDS and through global memory, with M0 as the wave finds it
@@ -15,10 +14,8 @@ Generic (gfx6-gfx8; gfx803 is where it was found and tested). The same code
 is in llvm-project main (FLATInstructions.td still carries "TODO: M0 if it
 could possibly access LDS (before gfx9? only)?").
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
-for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
-patch) needs no card and runs in every build of the llvm and python-base
-targets.
+The probe for this patch in patches/llvm/check-codegen.sh needs no card. It runs in
+every build of the llvm and python-base targets.
 
 WHY
 ---

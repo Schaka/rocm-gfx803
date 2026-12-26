@@ -22,7 +22,7 @@ This form of the fix comes from https://github.com/spy1134/rocm-gfx803 (MIT):
 the wait ahead of the invalidate, the scalar cache, the single ring
 reservation at the dispatch site, and the graph routing are spy1134's work.
 
-Verified on real hardware by spy1134 in that repository, against the same
+Measured by spy1134 in that repository, against the same
 rocm-systems commit: RX 590 (gfx803, MEC firmware 730), 2026-11-30, its ROCm
 10.2 image (phase A2, its docs/migration/results/a2.md), one binary with the
 flag toggled (its tools/gate/runtime and tools/tc-staleness):
@@ -44,8 +44,7 @@ stops at its first wrong case (61, sscal n=3). The batched eigh loops give 0
 bad calls with the fix and 300 of 300 bad (NaN) without it. The slot's speed
 cost was not measured on 10.2.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. To verify,
-run `tools/imgvalidate.sh <image>` on the card with an image built from this
+To test the fix, run `tools/imgvalidate.sh <image>` on the card with an image built from this
 chain. It runs ms3.py, ms4.py, multistream2.py, conbrace3.py, xprobe2.py,
 pinnedhost.py and graphprobe.py, plus an ms3.py control with
 CLR_GFX8_TC_RECORD_FENCE=0 that must reproduce stale copies. Also run the

@@ -2,8 +2,8 @@ ROCR-Runtime: give GFX7/GFX8 GPUs an SDMA blit again, with the ring and count pr
 uses, so that host-to-device and device-to-host copies run on the DMA engine
 instead of as shader waves.
 
-The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT). Verified on
-real hardware by spy1134 in that repository, against the same rocm-systems
+The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT). Measured by
+spy1134 in that repository, against the same rocm-systems
 commit: RX 590 (gfx803), 2026-12-05, libhsa-runtime64 built with its four
 ROCR patches, mounted over the library of its ROCm 10.2 image (phase R4, its
 docs/migration/results/r4.md; results in its docs/migration/results/sdma.md) and
@@ -132,7 +132,6 @@ the CPU, so no poll reaches the SDMA queue. spy1134 measured 720 model loads
 without a reset with it, and a reset on every one of 21 runs without it (that
 repository's docs/FINDINGS.md, "GPU resets from the SDMA engine").
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
 
 Applies to: rocm-systems release/therock-10.2 (commit
 43fa692e568e65a1fb84f2d1c74415b042839f10), after the chain of

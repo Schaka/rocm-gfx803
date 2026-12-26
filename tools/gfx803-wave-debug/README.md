@@ -1,17 +1,11 @@
 # gfx803 wave-state debugging
 
-Reads the GPU's own shader state during a live hang. This is what finally
-localized the silent dispatch hang (RESOLVED_VRAM_MARGINALITY_INVESTIGATION.md problem 1)
-after months of experiments against the queue/doorbell/interrupt layers came
-back negative -- none of those layers can park a wave in `s_waitcnt`, and
-nothing had looked at the shader side.
+These tools read the GPU's own shader state during a live hang. They show which wave
+is stuck, on which instruction, and what it waits for.
 
-The localization itself held up: the hang was root-caused to VRAM-clock
-marginality (see RESOLVED_VRAM_MARGINALITY_INVESTIGATION.md's top-of-file summary), and a
-wave stuck in `s_waitcnt vmcnt(0)` -- waiting on a vector-memory op that
-never returns -- is exactly the shader-side signature that condition
-predicts. These tools remain useful for any future gfx803 hang that isn't
-this one.
+A wave that waits forever in `s_waitcnt vmcnt(0)` waits for a memory operation that
+never returned. The usual cause is VRAM clocked above its rating. See "Host VBIOS
+setting" in the main `README.md` before you look further.
 
 Everything here is read-only against `amdgpu`'s debugfs. It needs root on the
 host (not in a container), and the GPU must still be enumerated.

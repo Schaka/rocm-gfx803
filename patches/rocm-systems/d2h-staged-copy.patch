@@ -52,15 +52,12 @@ Applies to: rocm-systems release/therock-10.2, commit
 43fa692e568e65a1fb84f2d1c74415b042839f10. d2h-null-dsthost.patch edits the
 copyMemory branch that this patch adds, so it applies after this one.
 
-VERIFIED ON REAL HARDWARE (gfx803 box, 2026-08-30) on ROCm 10.0, in an
-image: dblcpu churn 8/8 clean (5/5 faults without this patch), regchurn
-(the hipHostRegister minimal repro) 8/8 clean (10/10 faults without it),
-dcheck 8/8 data-correct, GEMM numerics ~1e-6, correctness sweeps unchanged.
+Measured on ROCm 10.0, runs with a GPU page fault: the torch `x.double().cpu()`
+alloc/free churn loop 5 of 5 without this patch and 0 of 8 with it, and the
+hipHostRegister minimal repro above 10 of 10 without it and 0 of 8 with it. The
+copied data matches the device data.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. To verify, in an image
-built from the commit above: the torch `x.double().cpu()` alloc/free churn
-loop and the hipHostRegister minimal repro above must run without a GPU page
-fault, and the copied data must match the device data.
+To test the fix, run both loops again. Neither may cause a GPU page fault.
 diff --git a/projects/clr/rocclr/device/rocm/rocblit.cpp b/projects/clr/rocclr/device/rocm/rocblit.cpp
 --- a/projects/clr/rocclr/device/rocm/rocblit.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocblit.cpp

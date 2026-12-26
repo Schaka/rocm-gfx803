@@ -18,10 +18,8 @@ Decode-only real-hardware result (Qwen2.5-1.5B-Instruct, ~192-token
 context): NUM_KV_SPLITS=2 measured fastest of {1,2,4,8} (median-of-N
 `vllm bench latency`/isolated decode-throughput trials) -- 62.76 tok/s vs
 61.98 tok/s without this kernel, ~99% of llama.cpp-Vulkan's 63.39 tok/s
-ceiling on the same hardware. See NOTES.md for the full
-investigation, including a real, confirmed, and fixed use-after-free race
-this kernel pair hit during development (not a logic bug -- see the long
-comment at the `_split_reduce_barrier` call site below).
+ceiling on the same hardware. The comment at the `_split_reduce_barrier`
+call site below says why the two launches need a barrier.
 
 The split kernel itself (`kernel_paged_attention_2d_split`) is now
 Triton-only as a fallback -- the live path is a hand-written HIP kernel
@@ -142,8 +140,7 @@ def kernel_paged_attention_2d_split(
     # range(0, num_blocks)`). A dynamic-START range (`range(split_start,
     # split_end)`) and an `if`-guard wrapping loop-carried acc/M/L updates
     # inside a fixed range(0, num_blocks) both produced wrong results on
-    # this ROCm/Triton backend even at NUM_KV_SPLITS=1 (see
-    # NOTES.md) -- likely a codegen issue with either dynamic
+    # this ROCm/Triton backend even at NUM_KV_SPLITS=1 -- likely a codegen issue with either dynamic
     # loop start or with predicated loop-carried state, not the split math
     # itself. Iterate 0..blocks_per_split unconditionally, compute the real
     # block index by offsetting inside the body instead. j can run past
@@ -281,7 +278,7 @@ def kernel_paged_attention_2d_reduce(
 # the call site for why: this hardware's caching allocator does not reliably
 # defer reuse of a just-freed buffer until the GPU has actually finished an
 # async kernel still reading it, so a function-local torch.empty() here is a
-# real (confirmed, reproduced) use-after-free race. Keyed by the exact shape
+# real use-after-free race. Keyed by the exact shape
 # tuple so a change in NUM_KV_SPLITS/model shape gets a fresh buffer instead
 # of reusing a wrongly-sized one. Also gives every call after the first a
 # static buffer address, which CUDA-graph capture/replay needs anyway.
@@ -431,9 +428,9 @@ def gfx803_split_decode_attention(
     # this ROCm/gfx803 backend, not a logic bug in either kernel (verified:
     # a host `torch.cuda.synchronize()` between the two launches eliminates
     # it completely, but that op is illegal during CUDA graph capture --
-    # `hipErrorStreamCaptureUnsupported`, confirmed directly on this stack.
+    # `hipErrorStreamCaptureUnsupported`.
     # A same-stream event record+wait eliminates it too and IS legal during
-    # capture, confirmed directly -- use that instead.
+    # capture, so use that instead.
     _split_reduce_barrier = torch.cuda.Event()
     _split_reduce_barrier.record()
     torch.cuda.current_stream().wait_event(_split_reduce_barrier)

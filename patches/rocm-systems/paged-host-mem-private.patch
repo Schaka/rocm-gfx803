@@ -3,8 +3,8 @@ cannot give a shared anonymous mapping huge pages but can give a private one,
 so that compaction stops evicting the GPU queues of a process with a large
 pinned host buffer.
 
-The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT). Verified on
-real hardware by spy1134 in that repository: RX 590 (gfx803), 2026-12-05,
+The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT). Measured by
+spy1134 in that repository: RX 590 (gfx803), 2026-12-05,
 libhsa-runtime64 built with its five ROCR patches, mounted over the library of
 its ROCm 10.2 image (phase R4, its docs/migration/results/r4.md) and of a
 llama.cpp image on that base, no desktop session, Linux 6.18,
@@ -114,7 +114,6 @@ host compacts memory than with HSA_PAGED_MEM_SHARED=1.
 The condition on transparent_hugepage/enabled is this repository's addition.
 It changes nothing on the host above, where private memory gets huge pages.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
 
 Applies to: rocm-systems release/therock-10.2 (commit
 43fa692e568e65a1fb84f2d1c74415b042839f10), after the three

@@ -1,10 +1,6 @@
-REFERENCE ONLY -- NOT built, applied, or shipped by this repo. Out-of-tree
-kernel (amdgpu/amdkfd) driver source, not a userspace ROCm component this
-repo's Docker image build touches. Per AGENTS.md's standing rule, driver
-changes belong outside this repo -- this file exists purely as documentation
-for a real, hardware-verified kernel bug found and fixed while chasing a
-severe vLLM engine-startup hang. See vllm-gfx803/NOTES.md for the full
-investigation.
+REFERENCE ONLY: this repo does not build, apply or ship this patch. It changes the
+host kernel's amdgpu/amdkfd driver, and this repo builds userspace images. Apply it
+to your own kernel if you hit the hang below.
 
 WHY: a thread could block forever inside
 rocr::core::InterruptSignal::WaitRelaxed() (via
@@ -12,9 +8,7 @@ BlitKernel::SubmitLinearCopyCommand -> RegionMemory::Freeze() ->
 ExecutableImpl::Freeze(), i.e. every compiled-kernel-binary "load into GPU"
 operation) with zero dmesg activity and zero GPU ring timeout -- the GPU had
 genuinely finished the copy, but the completion wakeup never reached the
-waiting userspace thread. Confirmed via live native gdb backtraces (17+
-minutes parked in this exact call) and full unfiltered `dmesg -T` showing no
-corroborating driver-level event on any ring/watchdog.
+waiting userspace thread.
 
 Root cause: kfd_events.c's kfd_signal_event_interrupt() ->
 lookup_signaled_event_by_partial_id() has a fast path that, for interrupt
@@ -59,18 +53,8 @@ Applies to: drivers/gpu/drm/amd/amdkfd/kfd_events.c (function
 lookup_signaled_event_by_partial_id()) and
 drivers/gpu/drm/amd/amdkfd/cik_event_interrupt.c (function
 cik_event_interrupt_wq()), against Fedora's kernel-7.1.9-200.fc44 source.
-Built as a standalone out-of-tree amdgpu.ko module against the box's
-running 7.1.8-200.fc44 headers (same recipe as this repo's other
-REFERENCE- kernel patches; the aggregate Fedora/RHEL patch between 7.1.8
-and 7.1.9 touches zero files under drivers/gpu/drm/amd), installed over the
-stock module, rebooted. Confirmed fixed: the hang that previously
-reproduced on ~10 separate attempts over several hours did not recur across
-repeated vLLM engine-startup runs after installing this build; engine init
-dropped from 60-90+ minutes (or indefinite hangs) to ~22 seconds.
-
-Worth reporting upstream to gitlab.freedesktop.org/drm/amd/-/issues (the
-freedesktop.org thread referenced above already has the bisection; this
-patch is a candidate fix, not yet submitted).
+With this patch, vLLM engine startup takes about 22 seconds and does not hang.
+Without it, startup took 60 to 90 minutes or never finished.
 
 --- a/drivers/gpu/drm/amd/amdkfd/kfd_events.c
 +++ b/drivers/gpu/drm/amd/amdkfd/kfd_events.c

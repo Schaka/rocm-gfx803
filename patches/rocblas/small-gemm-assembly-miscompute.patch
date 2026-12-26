@@ -1,32 +1,23 @@
-rocBLAS:
-gfx803's tuned Tensile assembly GEMM kernels silently miscompute whenever
-every dimension of the problem is small. Route those shapes to a HIP
-source kernel instead. See gfx803/patches/rocblas/small-gemm-assembly-miscompute.sh
-for the full WHY (measurements, isolation method, KERNEL_BUGS.md
-reference) -- unchanged from 6.4.4, reproduced here only for the WHAT.
+rocBLAS: gfx803's tuned Tensile assembly GEMM kernels compute wrong results
+whenever every dimension of the problem is small. Route those shapes to a HIP
+source kernel instead.
 
-RE-DIFF NOTE (7.14): two real changes were needed, both confirmed by
-reading the actual current source, not assumed:
+WHY
+---
+The assembly kernels are right from about 48x48x48 upwards, and for thin or
+GEMV-shaped problems with one large dimension. The fault needs m, n and k to be
+small together, and it shows down to a 1x1x1 problem. rocBLAS returns
+rocblas_status_success, so no caller can detect it. The fix is in rocBLAS
+because every consumer in the image reaches these kernels.
 
-1. Reindentation. tensile_host.cpp's runContractionProblem() gained an
-   is_device_memory_size_query() branch, which pushed the
-   `else { solution = library->findBestSolution(...); }` block this
-   patch replaces one level deeper (16-space body indent instead of
-   12-space). Purely cosmetic -- same surrounding control flow
-   (solutionBased/getSolutionByIndex branch above, fallbackTensileProblem
-   check below), just shifted.
+Measured on an RX 470 with ROCm 6.4.4, onnxruntime_test_all (4882 tests): 96
+failures without this patch, 12 with it. The tests that it fixes are Einsum,
+Attention, MultiHeadAttention and FusedMatMul cases.
 
-2. Real API change, not cosmetic: runContractionProblem's template
-   signature in 6.4.4 was
-   `template <typename TiA, typename To, typename Tc, typename TiB, typename TcA, typename TcB>`
-   (confirmed by fetching rocm-6.4.4's actual tensile_host.cpp) -- rocBLAS
-   supported distinct input types for the A and B operands. In the 7.14
-   source this collapsed to `template <typename Ti, typename To, typename Tc>`
-   -- a single input type covers both operands now. The original patch's
-   `std::is_same<TiA, float>::value && std::is_same<TiB, float>::value`
-   gate does not compile against 7.14 (no TiA/TiB in scope); rewritten to
-   `std::is_same<Ti, float>::value`, which is the direct equivalent now
-   that one type parameter does what two used to.
+The strided_batch condition is required. canSolve() looks at the problem shape
+and not at how the batch is addressed, so without the condition
+rocblas_gemm_batched_ex gets a source solution that rocBLAS then rejects with
+rocblas_status_invalid_value.
 
 WHAT
 ----
@@ -40,12 +31,8 @@ have picked. Falls through to the normal findBestSolution path if no
 source solution applies.
 
 Applies to: rocBLAS @ rocm-libraries release/therock-10.2, commit
-8faffed0f978198ccf6fcfbd57e8db6afc83f35f. NOT YET RE-VERIFIED ON REAL
-HARDWARE against this commit. The 6.4.4 measurements (onnxruntime_test_all
-failure counts, the 1x1x1 isolation, the source-vs-assembly timing
-comparison) are the check to rerun on an image built from it. See
-small-gemm-assembly-miscompute.sh for how this patch is applied and
-verified at build time.
+8faffed0f978198ccf6fcfbd57e8db6afc83f35f. To test the fix, run
+onnxruntime_test_all on the card and compare the failures with the counts above.
 
 diff --git a/library/src/tensile_host.cpp b/library/src/tensile_host.cpp
 index a0bf6c8167..6351fbdcec 100644

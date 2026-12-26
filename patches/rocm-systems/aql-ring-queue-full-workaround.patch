@@ -100,37 +100,26 @@ CLR requests a device-memory ring only on gfx94x and gfx125x
 (Settings::setKernelArgImpl in rocsettings.cpp), so the GFXIP 7/8 rejection
 of that path does not trigger for HIP on gfx803.
 
-Build it against a kernel WITHOUT REFERENCE-amdkfd-gfx7-8-queue-size-writeback,
-which forces the HQD back to the single ring size and cancels the double
-map, and never combine it with graph-replay-queue-size-cap.patch. A tree
-that doubles the reported size twice makes KFD reject every queue with
+The host kernel must be a stock one here. A kernel whose
+kfd_queue_acquire_buffers() writes the halved ring size back to
+properties->queue_size forces the HQD back to the single ring size and cancels
+the double map. A tree that doubles the reported size twice makes KFD reject every queue with
 `expected size 0x2000 not equal to mapping addr ... size 0x1000` in dmesg.
 
 Depends on: hsa-agent-rejects-legacy-doorbell.patch (applies on top of it;
 queue_full_workaround_ multiplies the legacy type-0 doorbell mask that patch
 restores).
 
-Supersedes: graph-replay-queue-size-cap.patch and its out-of-tree kernel
-companion REFERENCE-amdkfd-gfx7-8-queue-size-writeback.patch. Neither may be
-applied alongside this one -- see their headers.
-
 Applies to: rocm-systems release/therock-10.2, commit
 43fa692e568e65a1fb84f2d1c74415b042839f10.
 
-VERIFIED ON REAL HARDWARE (gfx803 box, 2026-08-28) on ROCm 7.14, where the
-ring was a userptr BO: the maximum queue size goes from 64 to 131072
-packets, and rocclr's live compute queue from 64 to 16384. This patch does
-not fix the silent dispatch hang: that hang reproduces with this patch and a
-16384-packet ring, and it comes from VRAM clocked above its rating (see
-"Required host setup" in README.md).
+Measured on ROCm 7.14, where the ring was a userptr BO: the maximum queue size
+goes from 64 to 131072 packets, and rocclr's live compute queue from 64 to 16384.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2, where the ring is a GTT
-BO. To verify, on a kernel without REFERENCE-amdkfd-gfx7-8-queue-size-writeback
-and in an image built from the commit above: hsa_queue_create must succeed
-for every power of two from 64 packets up to the agent's
-HSA_AGENT_INFO_QUEUE_MAX_SIZE (131072 on this card); dmesg must show no
-`expected size ... not equal to mapping` line and no VM fault; and a
-producer that fills a 64-packet queue exactly must keep draining.
+To test the fix, use a stock kernel and an image built from the commit above. hsa_queue_create must succeed for every power of two from 64 packets up to
+the agent's HSA_AGENT_INFO_QUEUE_MAX_SIZE (131072 on this card). dmesg must show no
+`expected size ... not equal to mapping` line and no VM fault. A producer that
+fills a 64-packet queue exactly must keep draining.
 
 diff --git a/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp b/projects/rocr-runtime/runtime/hsa-runtime/core/driver/kfd/amd_kfd_driver.cpp
 index 5c80e8cc70..e941d197b3 100644

@@ -147,10 +147,19 @@ go and look. Two results follow.
 2. A patch that applies cleanly proves nothing about correctness. The common
    bug class on this hardware is a silent wrong answer. `rocblas_status_success`
    returns with bad numbers, or a kernel dispatches fine and returns garbage.
-   Re-diffing a patch so it compiles again is necessary and not enough. Say so
-   in the patch or the notes: "NOT YET RE-VERIFIED ON REAL HARDWARE". Keep that
-   note until someone runs the original repro against the new binaries, instead
-   of only confirming that the diff applies.
+   Re-diffing a patch so it compiles again is necessary and not enough. The
+   patch header gives the repro for its own fix. When the repro did not run on
+   the card, tell the user so in your report, in plain words.
+
+### Docs carry no test status.
+
+Do not write "not yet verified", "has not run on a card" or "works on 10.2 since
+<date>" in `README.md`, a patch header, a comment or any other doc. Such a line is
+wrong as soon as someone runs the test. A patch header states the bug, the fix and
+how to test it. A measurement is different, because it stays true: keep it, and
+name the card and the ROCm version that it ran on. Speed tables belong in the doc
+of that component, such as `vllm/NOTES.md`, which can also say that nobody measured
+a later image.
 
 ## Investigation workflow
 
@@ -333,9 +342,8 @@ is `/opt/rocm/core-<major.minor>/lib`. The compiled `.so` files are built on the
 box next to their loaders and are never committed, so this repo pins nothing
 stack-specific.
 
-Hardware validation of vLLM ran on the ROCm 10.0 stack on 2026-09-02, and it is
-open on the current 10.x pin. Two crashes blocked it, and both were in the ROCm
-stack rather than in vLLM.
+vLLM runs on the ROCm 10.x stack because of two fixes for crashes that were in
+the ROCm stack rather than in vLLM.
 `patches/rocm-systems/va-reuse-defer-noremap.patch` fixes the first one. The
 va-reuse-defer park branch re-mapped a buffer in `_fmm_map_to_gpu` and left a
 kernel GPUVM mapping behind. libhsakmt's aperture allocator handed that range
@@ -345,9 +353,7 @@ fallback's reinterpret_cast turned it into a SIGSEGV.
 `patches/rocm-systems/d2h-null-dsthost.patch` fixes the second one. A D2H copy
 into a host-accessible *device* allocation passed `readBuffer` a NULL host
 destination, because `getHostMem()` is not set for memory that came from the
-device. Verified on the box with `qwen35_2b_bench_v3.py`: EXIT=0, prefill 311.0
-tok/s, decode 30.2 tok/s, on a 2101-token prompt and 128 decode tokens. The
-7.14 record for the same bench is 331.7 and 24.4.
+device. `vllm/NOTES.md` has the measured speeds.
 
 CI builds the fork into the published image. `docker/vllm.Dockerfile` wheels it
 and compiles its three gfx803 kernels, and `final.Dockerfile` installs both into

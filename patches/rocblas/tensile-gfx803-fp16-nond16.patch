@@ -8,12 +8,9 @@ WHY
 gfx803 (Polaris) has no packed-fp16 hardware: all d16/d16_hi sub-dword
 memory ops (buffer_load_short_d16_hi, ds_write_b16_d16_hi, ...),
 v_pk_* packed fp16 ALU, and v_*_mix_f32 mixed-precision instructions are
-GFX9+ only (confirmed against the live LLVM/AMDGPU assembler: every one
-errors with "instruction not supported on this GPU (gfx803)"). Tensile's
-fp16 kernels previously had no code path that could generate without
-those instructions, so every fp16 GEMM on this hardware fell through to
-the portability-only _fallback_ kernel. See
-patches/rocblas/TENSILE_GFX803_FP16_TODO.md for the full investigation.
+GFX9+ only. Without this patch, every Tensile fp16 kernel uses those
+instructions, so none can be generated for gfx803, and every fp16 GEMM falls
+back to the slow generic kernel.
 
 This patch has two parts:
 
@@ -59,10 +56,9 @@ This patch has two parts:
    against a CPU reference in double, was wrong in 823 of 824
    shape/solution pairs with the stock writer and in 0 with that fix. Built
    with WGM 1 everywhere instead, the default fp64 NT and TT GEMMs at 2048
-   ran 2.0x and 2.6x slower and fp32 TT 18% slower. The WGM > 1 kernels are
-   NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image: run
-   tools/correctness-suite/wgm_sweep on the card, which forces every
-   solution by index and reports each wrong one.
+   ran 2.0x and 2.6x slower and fp32 TT 18% slower. To test the
+   WGM > 1 kernels, run tools/correctness-suite/wgm_sweep on the card. It
+   forces every solution by index and reports each wrong one.
 
 REAL-HARDWARE VERIFICATION (RX 470, ROCm 7.14 client)
 ---

@@ -6,14 +6,14 @@ See the main `README.md`'s "Host BIOS setting: keep PCIe ASPM off" section
 for why this matters. Short version: on at least one gfx803 host (a
 Supermicro board whose ACPI FADT declares `the system doesn't support PCIe
 ASPM` and never hands OS-level ASPM control to Linux), enabled ASPM caused
-rare, extremely hard-to-diagnose multi-minute stalls under GPU load.
+rare multi-minute stalls under GPU load.
 `pcie_aspm=off` on the kernel cmdline does **not** fix this on a board like
 this -- it only disables Linux's own ASPM subsystem, it does not clear
 already-firmware-programmed Link Control register bits on a device Linux
-was never given control of. The only fix that actually worked was writing
+was never given control of. The fix is to write
 the PCIe Link Control register directly with `setpci`, on **both** ends of
-the link (the GPU endpoint and the CPU-side root port -- fixing only one
-end still reproduced the stall).
+the link (the GPU endpoint and the CPU-side root port). One end alone is not
+enough.
 
 `gfx803-aspm-disable.service` re-applies this on every boot (needed because
 the firmware re-programs the same bits at each boot). Install it:
@@ -55,9 +55,7 @@ an already-working container straight onto the box's own host filesystem
 at `/opt/rocm`, `/opt/venv`, `/opt/uv-python`. Once installed, run
 anything (gdb, ftrace/kprobes, py-spy, the actual benchmark) directly on
 the host with no `docker exec` wrapper and no PID-namespace translation
-between what a debugger sees and what `/sys/kernel/debug/...` reports --
-this box is dedicated gfx803 test hardware, so there's no isolation
-benefit to running the real workload in a container here, only cost.
+between what a debugger sees and what `/sys/kernel/debug/...` reports.
 
 ```sh
 sudo bash native-rocm-vllm-setup.sh          # copies from ct-old by default

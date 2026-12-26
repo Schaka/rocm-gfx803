@@ -2,9 +2,8 @@ ROCm-Device-Libs (ockl), ROCm 10.2 (llvm-project therock-10.2): on gfx8,
 device-side updates of an HSA signal never change its value, so device printf,
 assert() messages and every other hostcall service hang forever.
 
-Verified on real hardware by spy1134 in
-https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
-RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A2,
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT).
+Measured there on an RX 590 (gfx803), 2026-11-30, in that repository's ROCm 10.2 image (phase A2,
 its docs/migration/results/a2.md):
 tools/gate/runtime/hostcall.hip, built with the image's hipcc, printf from one
 lane and from 64 lanes, three launches each: every line printed and every
@@ -14,10 +13,8 @@ ockl it has the no-return form. Not run on the card: assert(), and
 runtime-compiled kernels (hiprtc), which link comgr's embedded ockl (see
 below).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
-for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
-patch) needs no card and runs in every build of the llvm and python-base
-targets.
+The probe for this patch in patches/llvm/check-comgr.sh needs no card. It runs in
+every build of the llvm and python-base targets.
 
 WHY
 ---

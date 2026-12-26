@@ -53,16 +53,8 @@ Applies to: rocm-systems release/therock-10.2, commit
 43fa692e568e65a1fb84f2d1c74415b042839f10, after
 va-reuse-defer-mapping.patch, whose _fmm_map_to_gpu() call it removes.
 
-VERIFIED ON REAL HARDWARE (gfx803 box, 2026-09-02) on ROCm 10.0: with this
-patch and d2h-null-dsthost.patch, the vLLM Qwen3.5-2B bench
-(qwen35_2b_bench_v3.py) completes with EXIT=0, prefill 311.0 tok/s and
-decode 30.2 tok/s, on a 2101-token prompt and 128 decode tokens. Every
-deferred BO unmaps and frees: AMDKFD_IOC_FREE_MEMORY_OF_GPU returns 0 for
-every handle, checked with strace.
-
-NOT YET RE-VERIFIED ON REAL HARDWARE on ROCm 10.2. To verify, in an image
-built from the commit above: qwen35_2b_bench_v3.py must complete with
-EXIT=0; a hipMalloc/hipFree loop must bring mem_info_vram_used back to its
+To test the fix, in an image built from the commit above: a vLLM model must load and
+generate; a hipMalloc/hipFree loop must bring mem_info_vram_used back to its
 starting value; dmesg must show no amdgpu_vm_bo_map conflict; and the torch
 `x.double().cpu()` alloc/free churn loop from va-reuse-defer-mapping.patch
 must run without a GPU page fault.

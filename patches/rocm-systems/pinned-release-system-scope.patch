@@ -37,15 +37,12 @@ unlocks the pinned buffer, no shader write to it can still be in flight.
 This is the same fence the codebase already relies on elsewhere
 (dispatchBarrierPacket(kBarrierPacketHeader), releaseGpuMemoryFence).
 
-gfx803-family-specific only in that gfx803 is where the race was
-confirmed; the unflushed-marker-vs-pinned-unlock ordering is generic CLR
-code, so the fix is strictly safer on every line.
+The unflushed-marker-vs-pinned-unlock ordering is generic CLR code, so the fix is
+safe on every architecture.
 
-VERIFIED ON REAL HARDWARE (gfx803 box, 2026-08-30): the D2H churn fault
-is fixed by the combination of this patch with va-reuse-defer-mapping and
-d2h-staged-copy; on its own it only makes the batch-pinned-release marker
-ordering safe (a system-scope barrier before the pinned buffer is
-unlocked).
+This patch makes the batch-pinned-release marker ordering safe: a system-scope
+barrier runs before the pinned buffer is unlocked. The D2H churn fault needs
+va-reuse-defer-mapping.patch and d2h-staged-copy.patch as well.
 diff --git a/projects/clr/rocclr/device/rocm/rocvirtual.cpp b/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 --- a/projects/clr/rocclr/device/rocm/rocvirtual.cpp
 +++ b/projects/clr/rocclr/device/rocm/rocvirtual.cpp

@@ -1,9 +1,8 @@
 AMDGPU, ROCm 10.2 (llvm-project therock-10.2, bdc35841): a callable function
 that writes M0 gives the caller's M0 back on GFX6-GFX8
 
-Verified on real hardware by spy1134 in
-https://github.com/spy1134/rocm-gfx803, the repository this patch comes from:
-RX 590 (gfx803), 2026-12-01, in that repository's ROCm 10.2 image (phase R1,
+This patch comes from https://github.com/spy1134/rocm-gfx803 (MIT).
+Measured there on an RX 590 (gfx803), 2026-12-01, in that repository's ROCm 10.2 image (phase R1,
 its docs/migration/results/r1.md): tools/gate/compiler/m0call.hip, built with the
 image's hipcc, 0 of 64 lanes wrong. Built with the stock 10.2 compiler all 64
 lanes are wrong: the LDS load after the call returns 0. With the four patches
@@ -16,10 +15,8 @@ Generic (gfx6-gfx8; gfx803 is where it was found). The stock ROCm 10.2
 compiler and the ROCm 6.4.4 one emit the same code; llvm-project main was
 not checked.
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image. The probe
-for this patch in patches/llvm/check-codegen.sh (check-comgr.sh for the ockl
-patch) needs no card and runs in every build of the llvm and python-base
-targets.
+The probe for this patch in patches/llvm/check-codegen.sh needs no card. It runs in
+every build of the llvm and python-base targets.
 
 WHY
 ---

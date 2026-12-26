@@ -1,8 +1,7 @@
 """gfx803 (Polaris/GCN3) multi-token GEMV for decode at 2 <= M <= 16.
 
-Decode at M > 1 previously had no gfx803-specific path at all: the tiled
-GEMM in gfx803_prefill_gemm.py tiles 64 activation rows, so it does 8x the
-MACs at M=8 and measured 12-48 GB/s of the card's ~168 GB/s copy bandwidth
+The tiled GEMM in gfx803_prefill_gemm.py is a bad fit for these sizes. It
+tiles 64 activation rows, so it does 8x the MACs at M=8 and measured 12-48 GB/s of the card's ~168 GB/s copy bandwidth
 at these sizes (see that module's docstring and NOTES.md). This kernel keeps
 the LLMM1 structure -- a wave owns its output rows and its lanes walk K in
 8-half chunks -- and adds the one thing LLMM1 cannot do: it divides the wave
@@ -18,9 +17,8 @@ tiled GEMM path at M=8. The budget is a memory roofline of ~6.7 ms per step
 -- 1134 MB of weights at 169 GB/s -- so what is left is not arithmetic:
 adding a token costs registers (MTOK=2/4/8/16 compile to 30/42/61/101 VGPRs)
 and registers cost waves per CU, which is what a latency-bound kernel needs
-in order to keep enough weight loads in flight. An earlier variant that put
-the tokens in the lanes instead held 28 VGPRs flat and measured slower at
-every batch size, because a weight chunk then fed one token per lane and the
+in order to keep enough weight loads in flight. Putting the
+tokens in the lanes instead holds 28 VGPRs flat and is slower at every batch size, because a weight chunk then fed one token per lane and the
 batch's reuse had to come from cache rather than registers.
 
 Unlike gfx803_prefill_gemm.py this needs no transposed weight copy and so no

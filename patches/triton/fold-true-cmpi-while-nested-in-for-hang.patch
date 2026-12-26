@@ -66,8 +66,7 @@ there reaches all of them.
 
 VERIFICATION
 ------------
-NOT YET RE-VERIFIED ON REAL HARDWARE on triton 3.9. The last hardware run used
-triton 3.8 (675c59878) on an RX 470. Three cases completed with correct results,
+Measured with triton 3.8 (675c59878) on an RX 470. Three cases completed with correct results,
 and the GPU returned to idle after each:
 - the minimal repro
 - the full search loop at grid 1 to 32 and batch 1 to 8

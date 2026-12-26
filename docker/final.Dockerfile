@@ -72,8 +72,7 @@ ENV PYTORCH_ROCM_ARCH=${ROCM_ARCH}
 # MIOpen's LightGBM solver ranker picks immediate-mode convolution solvers from
 # a model trained on no gfx8 card, and its solver list lacks six solvers that
 # run on gfx8, the restored Winograd ones among them. With it off, immediate
-# mode ranks by MIOpen's built-in WTI estimates, which is how the
-# hardware-tested ROCm 10.1 image chose.
+# mode ranks by MIOpen's built-in WTI estimates.
 ENV MIOPEN_ENABLE_LGBM_SELECTOR=0
 
 # PyTorch 2.15 resolves the "nccl" backend to ProcessGroupNCCL2, which creates

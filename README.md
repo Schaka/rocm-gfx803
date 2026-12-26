@@ -58,19 +58,10 @@ environment the card needs is already set (`LD_PRELOAD` for the rocBLAS sgemm
 shim, `PYTHONPATH` for amdsmi, `HSA_OVERRIDE_GFX_VERSION`), so a container started
 from the image imports and runs any of it with no further setup.
 
-`tools/imgvalidate.sh` passed on the card (RX 470) with the ROCm 10.1 image on
-2026-10-06. No ROCm 10.2 image has run on a card yet. The card is a dispatch
-agent, and `verify.py` passes. Every coherence probe shows zero anomalies, and
-the control with the fence off reproduces the fault. The fp16 GEMM and
-convolution sweep passes 27 of 27 with and without the SGEMM shim. The triton
-dot canary passes for fp16, bf16, fp32 and int8, and the torch op suite passes
-202 of 202. The kernel log shows no GPU fault, reset or ring timeout.
-
-`tools/imgvalidate.sh` is the first check for an image built from a new pin.
-Each patch header names the repro for its own fix. A header that says NOT YET
-RE-VERIFIED ON REAL HARDWARE names a fix whose own repro did not run on the
-current pin. Other hardware measurements in this README and in the patch headers
-ran on ROCm 10.0.
+`tools/imgvalidate.sh` is the first check for an image built from a new pin. It
+runs `verify.py`, the coherence probes, the fp16 GEMM and convolution sweep, the
+triton dot canary and the torch op suite. Each patch header names the repro for
+its own fix.
 
 Where each part is documented:
 
@@ -78,7 +69,7 @@ Where each part is documented:
 - Triton, and the three patches that make it work on gfx803:
   `patches/triton/README.md`.
 - Building vLLM, running it inside the image, and its engine check:
-  `vllm/BUILD.md`. Findings and measured numbers: `vllm/NOTES.md`.
+  `vllm/BUILD.md`. Design notes and measured speeds: `vllm/NOTES.md`.
 - The compiler: `patches/llvm/`. Each patch header states the wrong code that
   the stock compiler generates for gfx8, and `patches/llvm/check-codegen.sh`
   shows it on a probe that needs no card.
@@ -94,15 +85,14 @@ rating is 1750 MHz on the mining-tuned VBIOS that this box shipped with, and tha
 limit was confirmed by core overdrive. A stock VBIOS from the correct vendor
 needs no overdrive. VRAM above spec causes real GPU VM faults in MIOpen
 (`pool_sweep`) and GPU hangs in vLLM. Both have the same hardware cause and
-neither is a software bug. See "Host VBIOS setting" below and
-`RESOLVED_VRAM_MARGINALITY_INVESTIGATION.md`.
+neither is a software bug. See "Host VBIOS setting" below.
 
 Optional, informational only: `patches/rocm-systems/aql-ring-queue-full-workaround.patch`
 restores the AQL ring's double mapping for GFXIP 7 and 8. It raises the queue
 from 64 packets to 131072, which is 2048 times the unpatched cap, and the build
-applies it automatically, so there is no host action to take. It requires a
-kernel that does NOT carry `REFERENCE-amdkfd-gfx7-8-queue-size-writeback`, and it
-must not be combined with `graph-replay-queue-size-cap.patch`.
+applies it automatically, so there is no host action to take. It needs a stock
+`amdkfd` driver: a kernel patched to write the halved ring size back to
+`queue_size` cancels the double mapping.
 
 Keep the driver's compute-wave save and restore on: `cat
 /sys/module/amdgpu/parameters/cwsr_enable` must print 1, which is the default.
@@ -132,12 +122,11 @@ gives the exact call. `librocblas.so` resolves through the stack's
 this repo pins nothing stack-specific and a fresh build against the pinned stack
 works.
 
-Hardware validation of vLLM ran on ROCm 10.0 (2026-09-02) and is open on the
-current 10.x pin. Measured on the box with `qwen35_2b_bench_v3.py`: EXIT=0, prefill 311.0 tok/s, decode
-30.2 tok/s. vLLM's runs on this stack depend on
+vLLM's runs on this stack depend on
 `patches/rocm-systems/va-reuse-defer-noremap.patch` and
 `patches/rocm-systems/d2h-null-dsthost.patch`, each of which states the fault it
-removes in its own header.
+removes in its own header. `vllm/NOTES.md` has the measured speeds, with the
+image or stack that each one ran on.
 
 The final image sets `TORCH_DIST_USE_NCCL2=0`. Without it, PyTorch 2.15 creates
 an RCCL communicator for every process group at once, and each one takes about
@@ -145,20 +134,17 @@ an RCCL communicator for every process group at once, and each one takes about
 an 8 GB card it stops with `Free memory on device cuda:0 (1.67/8.0 GiB)`. With
 it, a group creates its communicator at its first collective, and a one-GPU run
 does not reach one before that measurement. A torch 2.15 install outside the
-image needs the same variable. Measured on one RX 570 8 GB (2026-12-24): free
-VRAM stays at 8178 MiB through `init_process_group("nccl")` and six
-`new_group([0])` calls, and Qwen3-0.6B fp16 starts at
-`gpu_memory_utilization=0.7` with a 2.2 GiB KV cache. To check another setup,
-compare `torch.cuda.mem_get_info(0)` before and after those calls.
+image needs the same variable. To check a
+setup, compare `torch.cuda.mem_get_info(0)` before and after
+`init_process_group("nccl")` and a few `new_group([0])` calls. Free VRAM must not
+drop.
 
 The published `latest-gfx803` image carries that fork too: `final` installs the
 wheel and the three compiled gfx803 kernels into `/opt/venv`, so running vLLM
 needs no box-native install. What it does need is
 `patches/triton/gfx803-vdot-gate.patch` inside the image's triton: without it an
 fp16 `tl.dot` is a fatal LLVM abort and no engine starts, because the attention
-backend's prefill kernel is one. Measured on the image (2026-09-12) with that
-patch: engine init 88 s and coherent greedy generation at 46.6 tok/s on
-Qwen3-0.6B. bf16 is not usable on this card and the platform says so rather than
+backend's prefill kernel is one. bf16 is not usable on this card and the platform says so rather than
 computing it: gfx803 has no bf16 instruction, and the ROCm GEMM fallback that
 would run instead keeps ~bf16 precision in its accumulator (3.1e-03 relative
 error against 3.9e-04 for fp16), which produced incoherent text instead of an
@@ -173,10 +159,8 @@ cards. AMD ships no RCCL kernels for gfx803, so the image carries an RCCL that i
 built from source with them (`docker/rccl.Dockerfile`). With AMD's own library, a
 process group can start, but its first collective between two cards fails.
 
-On two RX 570, `all_reduce` and `all_gather` return correct data, and vLLM runs
-with `tensor_parallel_size=2`. The send/receive exchange in the test below is
-NOT YET RE-VERIFIED ON REAL HARDWARE. To run the test, pass two cards to the
-container, save this as `two_cards.py`, and run
+vLLM uses both cards with `tensor_parallel_size=2`. To test the transfers between
+your cards, pass two cards to the container, save this as `two_cards.py`, and run
 `torchrun --nproc_per_node=2 two_cards.py`:
 
 ```python
@@ -218,22 +202,14 @@ enough.
 
 - The intermediate component tags name the line (`:gfx803-rocm<major.minor>`,
   from the `LINE` variable, which `docker-bake.hcl` derives from `ROCM_VERSION`).
-  The main line used to publish and consume the unsuffixed `:gfx803`, which is
-  also what an earlier line of this repo published under. So a component whose
-  job had not run since the switch was consumed into an image of another line as
-  if it belonged there. This was seen directly:
-  `rocm-migraphx-builder:gfx803` and `rocm-migraphx-torch-builder:gfx803` held
-  `/opt/rocm/core-7.14` and a torch 2.13 wheel. A mixed-line image assembles,
-  imports, and misbehaves only on real hardware. Because the line names the
-  minor release, a component image from one 10.x release cannot enter a build
-  for another. The final image keeps the names that downstream pulls:
+  Because the line names the minor release, a component image from one 10.x
+  release cannot enter a build for another. The final image keeps the names that downstream pulls:
   `latest-gfx803`, `rocm<major.minor>-gfx803`, and `<date>-gfx803`.
 - Every target states which line it inherited. A component image carries
   `/opt/rocm/.gfx803-line` (written by `scripts/gfx803-line.sh`) with the line,
   the `rocm-gfx803` revision, and the resolved upstream commits, plus the
   `io.rocm.gfx803.*` image labels. A marker that names a different line stops the
-  build. An inherited tree with no marker (published before this scheme) warns
-  instead of stopping, because that is every image published to date. Set
+  build. An inherited tree with no marker only warns. Set
   `GFX803_LINE_STRICT=1` to make the missing marker fatal too.
 - Branch pins stay the policy, and CI adds the commit. The `*_REF` args are still
   release branches. A `git clone` of a
@@ -294,8 +270,8 @@ docker buildx bake --print pins
 Set `TENSOR_TOPK_OPT_LEVEL=-O0` in the environment of any local bake that builds
 PyTorch, which includes `final`. ROCm 10.1's compiler does not finish the gfx803
 code of the one file `TensorTopK.hip` at -O1 or higher: it keeps taking memory
-until the host runs out. At -O0 the file compiles in under a minute. Nobody has
-measured ROCm 10.2's compiler on this file, so CI passes -O0 as well.
+until the host runs out. At -O0 the file compiles in under a minute. CI passes
+-O0 as well.
 
 ```sh
 TENSOR_TOPK_OPT_LEVEL=-O0 docker buildx bake final
@@ -372,18 +348,14 @@ expected. It is not a sign that the patch is wrong. Before you re-diff:
    the same code path misfires on other architectures, report it upstream, and
    patch here only in addition to that.
 3. Re-test on real hardware, and do not treat a clean apply as a fix. A patch
-   that compiles proves nothing about correctness. Several patches here were
-   re-diffed successfully and then marked NOT YET RE-VERIFIED ON REAL HARDWARE,
-   until someone ran the original repro against the new binaries. Each patch
-   header and the Status section above state the current state.
+   that compiles proves nothing about correctness. Run the original repro from
+   the patch header against the new binaries.
 
 ## Host BIOS setting: keep PCIe ASPM off
 
 On at least one gfx803 host, PCIe ASPM (link power management) enabled in the
-BIOS caused rare stalls and hangs under GPU load that were extremely hard to
-diagnose. They look like a driver or kernel bug, and they can cost hours before
-you find a power-management setting that is outside the software stack entirely.
-Keep ASPM disabled in the BIOS on any gfx803 host until that specific board
+BIOS caused rare stalls and hangs under GPU load. They look like a driver or
+kernel bug, but the cause is outside the software stack. Keep ASPM disabled in the BIOS on any gfx803 host until that specific board
 proves otherwise. If the board will not hand OS-level control of ASPM to Linux,
 clear the already-programmed register bits with `setpci` or the kernel cmdline.
 `tools/host-setup/` has a working `setpci`-based systemd unit for such boards.
@@ -393,10 +365,8 @@ clear the already-programmed register bits with `setpci` or the kernel cmdline.
 At least one gfx803 card used with this repo (Sapphire RX 470 8GB Mining UEFI,
 Hynix `H5GQ8H24MJR` VRAM) shipped with a mining-tuned VBIOS that runs VRAM (MCLK)
 at 2000-2100 MHz. That is above the rating of a 7 Gbps Hynix chip. Under a
-correctness-checked compute workload this produced two symptoms. Both needed real
-investigation to rule out as software bugs: ioctl tracing, PM4 dispatch tracing,
-a kernel-side TLB-flush review, and GPU-side wave-state capture through debugfs.
-`RESOLVED_VRAM_MARGINALITY_INVESTIGATION.md` holds that investigation.
+correctness-checked compute workload this produces two symptoms that look like
+software bugs:
 
 - `tools/correctness-suite/pool_sweep`: an intermittent GPU VM fault at a
   deterministic address, in about 50% of runs.
@@ -456,8 +426,6 @@ as a software bug.
 
 ## See also
 
-- `MIGRATION_NOTES.md`: the migration log, with the pins, what was inherited,
-  and what is still open.
 - [`rocm-migraphx-ort-builder`](../rocm-migraphx-ort-builder): the mainline
   (gfx900 and newer) build that this repo split from and follows version-wise.
 

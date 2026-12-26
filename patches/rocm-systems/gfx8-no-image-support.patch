@@ -9,7 +9,7 @@ GPU in the same machine keeps its images, which it loses without the patch.
 
 The patch comes from https://github.com/spy1134/rocm-gfx803 (MIT).
 
-Verified on real hardware by spy1134 in that repository, against the same
+Measured by spy1134 in that repository, against the same
 rocm-systems commit: RX 590 (gfx803), 2026-11-30, its ROCm 10.2 image (phase
 A1, its docs/migration/results/a1.md, with its doorbell and ring patches,
 host kernel 6.18.57 LTS), tools/gate/bringup/gate.sh, two rounds, each step in
@@ -110,7 +110,6 @@ To check: rocminfo and HIP programs see the card; a HIP program calling
 hipMallocArray and hipCreateTextureObject gets an error status and can still
 run a kernel afterwards (tools/gate/bringup/notex.hip).
 
-NOT YET RE-VERIFIED ON REAL HARDWARE in this repository's image.
 
 Applies to: rocm-systems release/therock-10.2 (commit
 43fa692e568e65a1fb84f2d1c74415b042839f10), after the chain of

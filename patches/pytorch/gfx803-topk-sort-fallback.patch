@@ -22,8 +22,7 @@ sorted in pieces along its largest other dimension. Each piece needs about
 The order of indices for equal values is not guaranteed, as torch.topk
 documents.
 
-The dispatch to the sort is verified on an RX 580 for small shapes. The sort in
-pieces is NOT YET RE-VERIFIED ON REAL HARDWARE. To check it, compare
+To test the sort in pieces, compare
 torch.topk(x, 5) with torch.topk(x.cpu(), 5) for x = torch.randn(640, 151936,
 device="cuda"), and read torch.cuda.max_memory_allocated() around the call: the
 increase must stay far below 1 GiB.
